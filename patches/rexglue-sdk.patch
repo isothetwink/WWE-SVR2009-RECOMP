@@ -423,10 +423,10 @@ index 0000000..9fa37af
 +}
 diff --git a/include/rex/net/svr_standings.h b/include/rex/net/svr_standings.h
 new file mode 100644
-index 0000000..5453e68
+index 0000000..cf91d9c
 --- /dev/null
 +++ b/include/rex/net/svr_standings.h
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,361 @@
 +#pragma once
 +#include <algorithm>
 +#include <array>
@@ -581,6 +581,14 @@ index 0000000..5453e68
 +      next = {};
 +    }
 +  }
++  Record localProfile(unsigned view) {
++    std::lock_guard lock(mutex);
++    Record r;
++    r.view = view;
++    r.id = self;
++    r.name = name;
++    return r;
++  }
 +  std::vector<Record> board(unsigned view, std::string* message = nullptr) {
 +    std::lock_guard lock(mutex);
 +    if (message)
@@ -717,6 +725,19 @@ index 0000000..5453e68
 +      auto* spec = specs.data() + 136 * i;
 +      auto view = unsigned(get(spec)), cols = unsigned(get(spec + 4));
 +      auto all = server.board(view);
++      const auto total = all.size();
++      const auto local = server.localProfile(view);
++      bool found = false;
++      for (auto& row : all) {
++        if (row.id == local.id) {
++          row.name = local.name;
++          found = true;
++        }
++      }
++      // My Records can request a signed-in player with no ranked results yet.
++      // A rank-zero row exists only for the personal query, never on the public board.
++      if (!found && local.id && (filter || around == local.id))
++        all.push_back(local);
 +      unsigned start = first;
 +      if (around)
 +        for (unsigned j = 0; j < all.size(); j++)
@@ -726,7 +747,7 @@ index 0000000..5453e68
 +        first = start;
 +      auto* v = dst + 8 + 16 * i;
 +      put(v, view);
-+      put(v + 4, all.size());
++      put(v + 4, total);
 +      put(v + 12, base + pos);
 +      unsigned n = 0, data = pos + 48 * count;
 +      for (unsigned j = start; j < all.size() && n < count; j++) {
@@ -740,7 +761,8 @@ index 0000000..5453e68
 +        }
 +        auto* row = dst + pos + 48 * n++;
 +        put(row, a.id, 8);
-+        put(row + 8, j + 1);
++        const unsigned rank = j < total ? j + 1 : 0;
++        put(row + 8, rank);
 +        put(row + 16, a.rating, 8);
 +        memcpy(row + 24, a.name.data(), std::min<size_t>(15, a.name.size()));
 +        put(row + 40, cols);
@@ -754,7 +776,7 @@ index 0000000..5453e68
 +            put(col + 16, a.rating, 8);
 +          } else {
 +            col[8] = 1;
-+            put(col + 16, id >= 2 && id <= 10 ? a.fields[id - 2] : id == 0xffff ? j + 1 : 0);
++            put(col + 16, id >= 2 && id <= 10 ? a.fields[id - 2] : id == 0xffff ? rank : 0);
 +          }
 +        }
 +      }
@@ -2529,7 +2551,7 @@ index c7c440d..e71c83d 100644
        return;
      }
 diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
-index ae2be52..5562e00 100644
+index ae2be52..06867a4 100644
 --- a/src/kernel/xam/apps/xgi_app.cpp
 +++ b/src/kernel/xam/apps/xgi_app.cpp
 @@ -11,6 +11,7 @@
@@ -2577,7 +2599,7 @@ index ae2be52..5562e00 100644
            // advertise a different session id for the host, but the invite
            // carries the one the title is searching for. Resolve via the
            // recorded invite host + join material.
-@@ -615,23 +621,34 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -615,23 +621,36 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t results_size = memory::load_and_swap<uint32_t>(buffer + 20);
        uint32_t results_ptr = memory::load_and_swap<uint32_t>(buffer + 24);
  
@@ -2585,7 +2607,9 @@ index ae2be52..5562e00 100644
 +        standings::Page page;
 +        if(!page.setup(memory_->TranslateVirtual(specs_ptr),specs_count,xuids_count) ||
 +           page.bytes>results_size) return X_E_INVALIDARG;
-+        page.fill(results_ptr,memory_->TranslateVirtual(results_ptr),memory_->TranslateVirtual(xuids_ptr));
++        auto written = page.fill(results_ptr, memory_->TranslateVirtual(results_ptr),
++                                 memory_->TranslateVirtual(xuids_ptr));
++        REXKRNL_INFO("SvR My Records users={} views={} rows={}", xuids_count, specs_count, written);
 +      }
        REXKRNL_DEBUG("XUserReadStats({}, {}, {:08X}, {}, {:08X}, {}, {:08X})", title_id, xuids_count,
                      xuids_ptr, specs_count, specs_ptr, results_size, results_ptr);
@@ -2622,6 +2646,27 @@ index ae2be52..5562e00 100644
        REXKRNL_DEBUG("XSessionWriteStats({:08X}, {:016X}, {:08X}, {:08X})", obj_ptr, xuid, num_views,
                      views_ptr);
  
+diff --git a/src/kernel/xam/apps/xlivebase_app.cpp b/src/kernel/xam/apps/xlivebase_app.cpp
+index e7ebd2d..bee94e4 100644
+--- a/src/kernel/xam/apps/xlivebase_app.cpp
++++ b/src/kernel/xam/apps/xlivebase_app.cpp
+@@ -60,6 +60,16 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message, uint32_t buffer_pt
+       REXKRNL_DEBUG("XUserMuteListQuery({:08X}, {:08X}) -> not muted", buffer_ptr, buffer_length);
+       return X_E_SUCCESS;
+     }
++    case 0x00058009: {
++      // SvR initializes an eight-byte list header before submitting this request.
++      // No entries are available from the private LAN service.
++      if (!buffer || (buffer_length && buffer_length != 16)) return X_E_INVALIDARG;
++      auto result = memory::load_and_swap<uint32_t>(buffer + 12);
++      if (!result) return X_E_INVALIDARG;
++      std::memset(memory_->TranslateVirtual(result), 0, 8);
++      REXKRNL_INFO("SvR LAN title list returned empty");
++      return X_E_SUCCESS;
++    }
+     case 0x00058007: {
+       // Occurs if title calls XOnlineGetServiceInfo, expects dwServiceId
+       // and pServiceInfo. pServiceInfo should contain pointer to
 diff --git a/src/kernel/xam/apps/xmp_app.cpp b/src/kernel/xam/apps/xmp_app.cpp
 index a5e9088..97c4bb9 100644
 --- a/src/kernel/xam/apps/xmp_app.cpp
@@ -2986,8 +3031,21 @@ index 1fda053..cbe2b86 100644
  }
  
  u32 XamGetCurrentTitleId_entry() {
+diff --git a/src/kernel/xam/xam_misc.cpp b/src/kernel/xam/xam_misc.cpp
+index f735670..9d445de 100644
+--- a/src/kernel/xam/xam_misc.cpp
++++ b/src/kernel/xam/xam_misc.cpp
+@@ -244,7 +244,7 @@ REX_EXPORT_STUB(__imp__XNetLogonGetServiceInfo);
+ REX_EXPORT_STUB(__imp__XNetLogonGetServiceNetworkID);
+ REX_EXPORT_STUB(__imp__XNetLogonGetState);
+ REX_EXPORT_STUB(__imp__XNetLogonGetTicketOpt);
+-REX_EXPORT_STUB(__imp__XNetLogonGetTitleID);
++
+ REX_EXPORT_STUB(__imp__XNetLogonGetTitleVersion);
+ REX_EXPORT_STUB(__imp__XNetLogonGetUserPrivileges);
+ REX_EXPORT_STUB(__imp__XNetLogonInitOverrideInfo);
 diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
-index 13b60f0..f9e4ec4 100644
+index 13b60f0..d807c2a 100644
 --- a/src/kernel/xam/xam_net.cpp
 +++ b/src/kernel/xam/xam_net.cpp
 @@ -14,6 +14,7 @@
@@ -3118,6 +3176,46 @@ index 13b60f0..f9e4ec4 100644
      // System Link over RexNet rides the shard subnet -- it IS the virtual LAN
      // that a title's broadcasts land on (§17.3.6). So turning on rexnet_syslink
      // implies the ambient shard, even when no rexnet.toml opted into it;
+@@ -441,17 +389,10 @@ void RexNetStartup() {
+           "RexNet");
+     }
+ 
+-    // Local profile from identity (design spec §11): a stable offline-format
+-    // XUID derived from the keypair, so the same install presents the same
+-    // identity to every title. The profile NAME is the player's pseudonym,
+-    // not their display name: titles put the gamertag in their own packets
+-    // (Fable 2's join messages and its presence channel reach strangers and
+-    // the whole LAN), and a display name never goes to a non-friend
+-    // (§17.3.8). Where a title shows another player, the shell names them
+-    // by the §17.2 rule instead.
++    // The private VPN profile uses the gamertag selected in F6.
+     if (auto* profile = kernel_state->user_profile()) {
+-      profile->set_identity(net::RexNet::XuidFromPeer(rexnet->local_peer_id()),
+-                            net::Pseudonym(rexnet->local_peer_id()));
++      profile->set_identity(net::RexNet::XuidFromPeer(rexnet->local_peer_id()), settings.name);
++      REXKRNL_INFO("SvR LAN profile loaded from F6");
+       // The profile just went from signed-in-locally to signed-in-to-LIVE.
+       // Titles cache XamUserGetSigninState and only re-scan on
+       // XN_SYS_SIGNINCHANGED (Fable 2 keeps NLivePresence in
+@@ -471,6 +412,10 @@ void RexNetStartup() {
+ }
+ #endif  // REXGLUE_ENABLE_REXNET
+ 
++u32 SvRLogonTitle_entry(u32 caller) {
++  return REX_KERNEL_STATE()->title_id();
++}
++
+ u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
+   if (params) {
+     assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
+@@ -1875,6 +1820,7 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
+ }  // namespace kernel
+ }  // namespace rex
+ 
++REX_EXPORT(__imp__XNetLogonGetTitleID, rex::kernel::xam::SvRLogonTitle_entry)
+ REX_EXPORT(__imp__NetDll_XNetStartup, rex::kernel::xam::NetDll_XNetStartup_entry)
+ REX_EXPORT(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
+ REX_EXPORT(__imp__NetDll_XNetGetOpt, rex::kernel::xam::NetDll_XNetGetOpt_entry)
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
 index 5a572ce..f5043b6 100644
 --- a/src/kernel/xam/xam_ui.cpp
@@ -3158,7 +3256,7 @@ index 5a572ce..f5043b6 100644
  
  void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
 diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
-index 9be10c0..b9169fb 100644
+index 9be10c0..2cbb21a 100644
 --- a/src/kernel/xam/xam_user.cpp
 +++ b/src/kernel/xam/xam_user.cpp
 @@ -14,6 +14,7 @@
@@ -3169,25 +3267,32 @@ index 9be10c0..b9169fb 100644
  #include <cstring>
  
  #include <rex/cvar.h>
-@@ -743,6 +744,37 @@ u32 XamWriteGamerTile_entry(u32 arg1, u32 arg2, u32 arg3, u32 arg4, u32 arg5, u3
+@@ -743,6 +744,44 @@ u32 XamWriteGamerTile_entry(u32 arg1, u32 arg2, u32 arg3, u32 arg4, u32 arg5, u3
    return X_ERROR_SUCCESS;
  }
  
 +class StatsEnumerator final : public XEnumerator {
 + public:
 +  standings::Page page;
++  bool started = false;
 +  StatsEnumerator(KernelState* state, standings::Page p)
 +    : XEnumerator(state,1,p.bytes),page(std::move(p)) {}
 +  uint32_t WriteItems(uint32_t ptr,uint8_t* data,uint32_t* written) override {
 +    *written=page.fill(ptr,data);
 +    page.first+=page.count;
 +    page.around=0;
-+    return *written?X_ERROR_SUCCESS:X_ERROR_NO_MORE_FILES;
++    // The first call returns a valid XUSER_STATS_READ_RESULTS even when empty.
++    const bool exhausted = started && !*written;
++    started = true;
++    REXKRNL_INFO("SvR leaderboard page rows={} exhausted={}", *written, exhausted);
++    return exhausted ? X_ERROR_NO_MORE_FILES : X_ERROR_SUCCESS;
 +  }
 +};
 +u32 CreateStats_entry(u32 title,u32 by_rank,u64 anchor,u32 count,u32 views,mapped_void specs,
 +                      mapped_u32 size,mapped_u32 handle) {
 +  standings::Page page;
++  REXKRNL_INFO("SvR leaderboard request by_rank={} count={} views={}", uint32_t(by_rank),
++               uint32_t(count), uint32_t(views));
 +  if(!size || !handle || !specs || !page.setup(specs.as<uint8_t*>(),views,count))
 +    return X_ERROR_INVALID_PARAMETER;
 +  uint64_t value=anchor;
@@ -3207,7 +3312,7 @@ index 9be10c0..b9169fb 100644
  u32 XamSessionCreateHandle_entry(mapped_u32 handle_ptr) {
    *handle_ptr = 0xCAFEDEAD;
    return X_ERROR_SUCCESS;
-@@ -792,7 +824,7 @@ REX_EXPORT_STUB(__imp__XamUserAddRecentPlayer);
+@@ -792,7 +831,7 @@ REX_EXPORT_STUB(__imp__XamUserAddRecentPlayer);
  REX_EXPORT_STUB(__imp__XamUserAllowedToPostToSocialNetwork);
  REX_EXPORT_STUB(__imp__XamUserCreateAvatarAssetEnumerator);
  REX_EXPORT_STUB(__imp__XamUserCreatePlayerEnumerator);

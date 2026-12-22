@@ -43,6 +43,22 @@ int main(int argc, char **argv) {
   auto file = std::filesystem::temp_directory_path() /
               ("svr09-test-" + std::to_string(GetCurrentProcessId()) + ".txt");
   server.init(host ? 1 : 2, self, cfg.display_name, file);
+  {
+    Page empty;
+    uint8_t spec[136]{}, id[8]{};
+    put(spec,4);
+    put(id,self,8);
+    assert(empty.setup(spec,1,1));
+    std::vector<uint8_t> data(empty.bytes);
+    assert(empty.fill(4096,data.data())==0 && get(data.data())==1 && get(data.data()+16)==0);
+    assert(empty.fill(4096,data.data(),id)==1);
+    assert(get(data.data()+12)==0 && get(data.data()+32)==0);
+    assert(std::string((char*)data.data()+48)==cfg.display_name);
+    put(id,self+1,8);
+    assert(empty.fill(4096,data.data(),id)==0 && server.board(4).empty());
+    puts("PASS empty public board, local name, unranked personal record and other ID");
+  }
+
   uint8_t props[96]{};
   put(props, 0x2000008b);
   put(props + 16, host ? 50 : 75, 8);
@@ -134,3 +150,4 @@ int main(int argc, char **argv) {
        "readback");
   return 0;
 }
+
