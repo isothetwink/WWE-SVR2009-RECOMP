@@ -2535,7 +2535,7 @@ index 1fda053..cbe2b86 100644
  
  u32 XamGetCurrentTitleId_entry() {
 diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
-index 13b60f0..924d5a5 100644
+index 13b60f0..bc739f2 100644
 --- a/src/kernel/xam/xam_net.cpp
 +++ b/src/kernel/xam/xam_net.cpp
 @@ -47,6 +47,7 @@
@@ -2546,8 +2546,12 @@ index 13b60f0..924d5a5 100644
  #endif
  
  #if REX_PLATFORM_WIN32
-@@ -276,60 +277,23 @@ void RexNetStartup() {
-     options.listen_port = static_cast<uint16_t>(REXCVAR_GET(rexnet_listen_port));
+@@ -272,64 +273,25 @@ void RexNetStartup() {
+     auto* kernel_state = REX_KERNEL_STATE();
+ 
+     net::RexNetOptions options;
+-    options.force_tunnel = REXCVAR_GET(rexnet_force_tunnel);
+-    options.listen_port = static_cast<uint16_t>(REXCVAR_GET(rexnet_listen_port));
      options.game_port = static_cast<uint16_t>(REXCVAR_GET(rexnet_game_port));
      options.title_id = kernel_state->title_id();
 -    options.display_name = REXCVAR_GET(rexnet_display_name);
@@ -2614,14 +2618,14 @@ index 13b60f0..924d5a5 100644
 -        REXKRNL_INFO("rexnet.toml: {} extra bootstrap peer(s)", game_config->bootstrap.size());
 -      }
 -    }
-+    // Select only the private peer supplied by the SvR launcher.
++    // Select only the private peer supplied by the F6 settings panel.
 +    options.use_default_bootstrap = false;
 +    options.force_tunnel = true;
 +    options.listen_port = 30740;
  
      auto* rexnet = net::RexNet::InitializeShared(options);
      if (!rexnet) {
-@@ -410,23 +374,6 @@ void RexNetStartup() {
+@@ -410,23 +372,6 @@ void RexNetStartup() {
        REXKRNL_INFO("XNetStartup: no title XDBF; game name not advertised");
      }
  
@@ -2987,6 +2991,57 @@ index 28b44a4..2d4430e 100644
 +
  }  // namespace util
  }  // namespace rex::ui::d3d12
+diff --git a/src/ui/imgui_drawer.cpp b/src/ui/imgui_drawer.cpp
+index 1a3c977..41ab35d 100644
+--- a/src/ui/imgui_drawer.cpp
++++ b/src/ui/imgui_drawer.cpp
+@@ -21,6 +21,10 @@
+ #include <rex/logging.h>
+ #include <rex/ui/imgui_dialog.h>
+ #include <rex/ui/imgui_drawer.h>
++#if REXGLUE_ENABLE_REXNET
++#include <rex/ui/keybinds.h>
++#include <rex/ui/overlay/rexnet_overlay.h>
++#endif
+ #include <rex/ui/ui_event.h>
+ #include <rex/ui/window.h>
+ 
+@@ -91,6 +95,11 @@ void ApplyDefaultStyle(ImGuiStyle& style) {
+ 
+ }  // namespace
+ 
++#if REXGLUE_ENABLE_REXNET
++// The native port owns one drawer. Keep its ABI compatible with retail builds.
++static std::unique_ptr<RexNetOverlayDialog> lan_dialog;
++#endif
++
+ ImGuiDrawer::ImGuiDrawer(rex::ui::Window* window, size_t z_order, FontSetupCallback font_setup,
+                          StyleSetupCallback style_setup)
+     : window_(window),
+@@ -98,9 +107,23 @@ ImGuiDrawer::ImGuiDrawer(rex::ui::Window* window, size_t z_order, FontSetupCallb
+       font_setup_(std::move(font_setup)),
+       style_setup_(std::move(style_setup)) {
+   Initialize();
++#if REXGLUE_ENABLE_REXNET
++  RegisterBind("bind_svr_lan", "F6", "VPN LAN Play", [this] {
++    if (lan_dialog) {
++      lan_dialog.reset();
++    } else {
++      lan_dialog = std::make_unique<RexNetOverlayDialog>(this);
++    }
++  });
++  REXLOG_INFO("SvR LAN: F6 settings registered");
++#endif
+ }
+ 
+ ImGuiDrawer::~ImGuiDrawer() {
++#if REXGLUE_ENABLE_REXNET
++  UnregisterBind("bind_svr_lan");
++  lan_dialog.reset();
++#endif
+   SetPresenter(nullptr);
+   SetWindowTextInputActive(false);
+   if (!dialogs_.empty()) {
 diff --git a/src/ui/overlay/rexnet_overlay.cpp b/src/ui/overlay/rexnet_overlay.cpp
 index 7b7943a..5f0ea22 100644
 --- a/src/ui/overlay/rexnet_overlay.cpp
@@ -3363,21 +3418,10 @@ index 7b7943a..5f0ea22 100644
 -
  }  // namespace rex::ui
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 5931c05..26d848a 100644
+index 5931c05..6f86173 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
-@@ -57,6 +57,10 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
-     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
- 
- namespace rex {
-+#if REXGLUE_ENABLE_REXNET
-+// Retain the release ReXApp layout used by the native renderer.
-+static std::unique_ptr<ui::RexNetOverlayDialog> lan_dialog;
-+#endif
- 
- // --- ReXApp ---
- 
-@@ -212,7 +216,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -212,7 +212,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
      return false;
    }
@@ -3388,7 +3432,7 @@ index 5931c05..26d848a 100644
      auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
      REXLOG_ERROR("{}", msg);
      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
-@@ -267,8 +273,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -267,8 +269,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
    std::string xex_image = "game:\\default.xex";
    OnLoadXexImage(xex_image);
  
@@ -3400,7 +3444,7 @@ index 5931c05..26d848a 100644
      constexpr std::string_view kGameDevice = "game:\\";
      constexpr std::string_view kDDevice = "d:\\";
      std::string_view tail = xex_image;
-@@ -375,9 +382,9 @@ bool ReXApp::SetupPresentation() {
+@@ -375,9 +378,9 @@ bool ReXApp::SetupPresentation() {
        }
      }
      window_->SetPresenter(presenter);
@@ -3412,13 +3456,11 @@ index 5931c05..26d848a 100644
      immediate_drawer_ = OnCreateImmediateDrawer();
      if (immediate_drawer_) {
        SetupOverlays(/*presenter=*/nullptr, immediate_drawer_.get());
-@@ -428,18 +435,14 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
+@@ -428,17 +431,7 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
        achievements_overlay_ = CreateAchievementsOverlay();
      }
    });
-+
-+
- #if REXGLUE_ENABLE_REXNET
+-#if REXGLUE_ENABLE_REXNET
 -  // Only bound when the module is compiled in: a keybind that opens nothing
 -  // reads as a broken feature rather than an absent one.
 -  rex::ui::RegisterBind("bind_rexnet", "F6", "Toggle RexNet overlay", [this] {
@@ -3427,22 +3469,9 @@ index 5931c05..26d848a 100644
 -    } else {
 -      rexnet_overlay_ = std::make_unique<ui::RexNetOverlayDialog>(imgui_drawer_.get());
 -    }
-+  rex::ui::RegisterBind("bind_svr_lan", "F6", "VPN LAN Play", [this] {
-+    if (lan_dialog) lan_dialog.reset();
-+    else lan_dialog = std::make_unique<ui::RexNetOverlayDialog>(imgui_drawer_.get());
-   });
- #endif
--
+-  });
+-#endif
++
+ 
    OnCreateDialogs(imgui_drawer_.get());
  }
- 
-@@ -571,6 +574,9 @@ void ReXApp::OnRestored(ui::UIEvent& e) {
- 
- void ReXApp::OnDestroy() {
-   // Notify subclass before cleanup
-+#if REXGLUE_ENABLE_REXNET
-+  lan_dialog.reset();
-+#endif
-   OnShutdown();
- 
-   // Unregister overlay keybinds before destroying dialogs
