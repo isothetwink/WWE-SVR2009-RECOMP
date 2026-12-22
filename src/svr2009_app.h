@@ -189,8 +189,8 @@ class Svr2009App : public rex::ReXApp {
     SetControllersShared(REXCVAR_GET(svr_controllers_shared));
     // Updates (settings menu > Update): a check at startup, installed only when the player says.
     svr::Updater::Config update;
-    update.repo = "nefariousjosiah/WWE-SVR2009-RECOMP";
-    update.asset = "SVR2009-NATIVE.zip";
+    update.repo = "isothetwink/WWE-SVR2009-RECOMP";
+    update.asset = "SVR2009-LAN-PC.zip";
     update.exe = "svr2009.exe";
     update.settings_file = "svr2009.toml";
     update.current_version = SVR_VERSION;

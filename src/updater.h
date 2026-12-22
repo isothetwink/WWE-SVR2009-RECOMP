@@ -36,7 +36,7 @@ class Updater {
 
   struct Config {
     std::string repo;             // "owner/name" on GitHub
-    std::string asset;            // the release zip, e.g. "SVR2009-NATIVE.zip"
+    std::string asset;            // the release zip, e.g. "SVR2009-LAN-PC.zip"
     std::string exe;              // e.g. "svr2009.exe"
     std::string settings_file;    // e.g. "svr2009.toml"
     std::string current_version;  // e.g. "0.4"

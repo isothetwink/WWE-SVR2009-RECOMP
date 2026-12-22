@@ -2,7 +2,18 @@
 
 Start svr2009.exe and press F6. Choose Host or Join, enter your player name and select your VPN IPv4 address. A guest also enters the host address. Save and restart the game. Use Xbox LIVE and Player Match for the match itself. Offline is the default. Use UDP 30740 on a trusted VPN. Profiles are local and each PC creates its own identity.
 
-This experimental fork uses the RexNet branch of ReXGlue. The networking runtime is compiled into rexruntime.dll. The supplied Windows runtime works with the existing 4.0-series game binaries. A fresh source build requires Rust stable for x64 MSVC and the original setup steps below, including the user's own shader cache. Use the fork's runtime with matching versions on both computers. The upstream updater can replace the custom runtime.
+This experimental fork uses the RexNet branch of ReXGlue. The networking runtime is compiled into rexruntime.dll. The supplied Windows runtime works with the existing 4.0-series game binaries. A fresh source build requires Rust stable for x64 MSVC and the original setup steps below, including the user's own shader cache. Use the fork's runtime with matching versions on both computers. Use the LAN executables as well as the DLLs. The original executables still check the upstream feed.
+
+## LAN updates
+
+Open F1 and select Update to check [the LAN releases](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases).
+Startup checks follow the existing Check for updates setting. Confirm an offered update and restart when prompted.
+A push to the branch alone does not publish an update.
+
+Maintainers should bump the numeric CMake project version, build both renderers on the vpn-lan branch,
+run tools/windows/package_release.ps1 and attach SVR2009-LAN-PC.zip to a stable GitHub release
+tagged vMAJOR.MINOR.PATCH on that commit. Publish only after the asset is attached.
+Keep personal configurations, standings, profiles, game images and mod files out of release packages.
 
 Two local game processes have identified each other with the transport, and the network test exchanged packets after discovering a session. A complete match through the Xbox LIVE menus across two PCs still needs testing.
 

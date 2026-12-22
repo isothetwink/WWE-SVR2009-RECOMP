@@ -1,7 +1,7 @@
 # Build the public release zip: this game's native build, WITHOUT any game files.
 #   powershell -ExecutionPolicy Bypass -File tools\windows\package_release.ps1
 # The version comes from CMakeLists.txt (project VERSION), the same one the game shows in its menu.
-# Output: dist\v<version>\SVR2009-NATIVE.zip (and the unpacked folder dist\SVR2009-NATIVE-v<version>).
+# Output: dist\v<version>\SVR2009-LAN-PC.zip (and the unpacked folder dist\SVR2009-LAN-PC-v<version>).
 # Players put their own disc image next to svr2009.exe (or pick it on first start) and run it.
 param([string]$Version = "")
 $ErrorActionPreference = "Stop"
@@ -11,7 +11,7 @@ if (-not $Version) { $Version = $ProjectVersion }
 if ($Version -ne $ProjectVersion) { throw "-Version $Version differs from CMakeLists.txt ($ProjectVersion): the game would show the wrong version" }
 $Id = "svr2009"
 $Title = "WWE SmackDown vs. Raw 2009"
-$Name = "SVR2009-NATIVE"
+$Name = "SVR2009-LAN-PC"
 $Build = "$Root\out\build\win-amd64-release"
 if (-not (Test-Path "$Build\$Id.exe")) { throw "Build the game first: tools\windows\build.ps1" }
 # A CMake cache reset once silently rebuilt with the emulated GPU: only the native build ships.
@@ -177,7 +177,7 @@ saves of its own, in userdata-mods: your own saves stay as they are.
 
 Licence: this program is free software under the GNU General Public License v3.0
 (licenses/this project (GPL-3.0).txt); the other licences are in the licenses folder.
-Source code: https://github.com/nefariousjosiah/WWE-SVR2009-RECOMP
+Source code: https://github.com/isothetwink/WWE-SVR2009-RECOMP/tree/vpn-lan
 "@ | Set-Content "$Out\README.txt" -Encoding ascii
 
 # Licence notices that travel with the binaries.

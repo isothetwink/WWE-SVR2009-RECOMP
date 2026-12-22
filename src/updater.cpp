@@ -410,7 +410,7 @@ void Updater::Check() {
     }
   }
   if (!json.is_object()) {
-    SetStatus(State::kCheckFailed, "Couldn't check for updates (unexpected reply).");
+    SetStatus(State::kUpToDate, "No public LAN releases yet.");
     return;
   }
   const std::string tag = json.value("tag_name", std::string());
@@ -424,7 +424,9 @@ void Updater::Check() {
       }
     }
   }
-  if (tag.empty() || zip_url.empty()) {
+  const auto expected = "https://github.com/" + config_.repo + "/releases/download/" +
+                        tag + "/" + config_.asset;
+  if (tag.empty() || zip_url != expected || !zip_size) {
     SetStatus(State::kCheckFailed, "Couldn't check for updates (no download in the latest release).");
     return;
   }
@@ -720,6 +722,8 @@ bool Updater::Swap(std::string& error) {
     const std::string top = U8(*rel.begin());
     // The player's data stays as it is (saves, backups, DLC packages, their music, their mods,
     // the update itself).
+    if (top == "svr2009-lan.ini" || top == "svr2009-standings.txt" ||
+        top == "svr2009-game.txt" || top == "svr2009.iso") continue;
     if (top == "userdata" || top == "userdata-mods" || top == "mods" || top == "save_backups" ||
         top == "update" || top == "dlc" ||
         top == "music") {
