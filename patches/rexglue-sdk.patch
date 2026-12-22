@@ -3626,10 +3626,20 @@ index 13b60f0..76ad30a 100644
  REX_EXPORT(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
  REX_EXPORT(__imp__NetDll_XNetGetOpt, rex::kernel::xam::NetDll_XNetGetOpt_entry)
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
-index 5a572ce..f5043b6 100644
+index 5a572ce..f4ffe64 100644
 --- a/src/kernel/xam/xam_ui.cpp
 +++ b/src/kernel/xam/xam_ui.cpp
-@@ -507,13 +507,27 @@ u32 XamShowDeviceSelectorUI_entry(u32 user_index, u32 content_type, u32 content_
+@@ -10,6 +10,9 @@
+  */
+ 
+ #include <rex/logging.h>
++#include <rex/net/svr_standings.h>
++#include <rex/input/input_system.h>
++#include <rex/system/xam/user_profile.h>
+ #include <rex/runtime.h>
+ #include <rex/string.h>
+ #include <rex/system/flags.h>
+@@ -507,13 +510,27 @@ u32 XamShowDeviceSelectorUI_entry(u32 user_index, u32 content_type, u32 content_
                  uint32_t(user_index), uint32_t(content_type), uint32_t(content_flags),
                  uint64_t(total_requested), device_id_ptr.guest_address(),
                  overlapped.guest_address());
@@ -3664,6 +3674,132 @@ index 5a572ce..f5043b6 100644
  }
  
  void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
+@@ -542,6 +559,116 @@ void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
+   exit(1);
+ }
+ 
++// XShowGamerCardUI hands control back immediately. SvR waits for XN_SYS_UI
++// to close, so never block the guest thread while the overlay is being drawn.
++class SvrGamerCard final : public XamDialog {
++ public:
++  SvrGamerCard(ui::ImGuiDrawer* drawer, KernelState* kernel, uint32_t user,
++               standings::Record record, unsigned place)
++      : XamDialog(drawer), kernel_(kernel), user_(user), record_(std::move(record)), place_(place) {}
++
++  void OnDraw(ImGuiIO& io) override {
++    if (!opened_) {
++      ImGui::OpenPopup("Gamercard");
++      opened_ = true;
++      opened_at_ = ImGui::GetTime();
++    }
++    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x*.5f, io.DisplaySize.y*.5f),
++                            ImGuiCond_Appearing, ImVec2(.5f,.5f));
++    if (!ImGui::BeginPopupModal("Gamercard", nullptr,
++          ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
++      Close();
++      return;
++    }
++    ImGui::TextColored(ImVec4(.55f,.85f,.28f,1.f), "SvR 2009    /    VPN LAN");
++    ImGui::Separator();
++    ImGui::TextUnformatted(record_.name.c_str());
++    if (place_) {
++      ImGui::Text("Overall  #%u", place_);
++      if (record_.mask & 512) ImGui::Text("Rating  %lld", (long long)record_.rating);
++      if (record_.mask & 4) ImGui::Text("Superstar Rank  %d", record_.fields[2]);
++      ImGui::Text("Wins  %d     Losses  %d     Draws  %d",
++                  record_.fields[4], record_.fields[5], record_.fields[6]);
++    } else {
++      ImGui::TextDisabled("No overall ranking available");
++    }
++    ImGui::Spacing();
++    bool dismiss = ImGui::Button("Close", ImVec2(110,0));
++    ImGui::SameLine();
++    ImGui::TextDisabled("B  /  Esc");
++    dismiss |= ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
++               ImGui::IsKeyPressed(ImGuiKey_Enter, false);
++    auto* input = static_cast<rex::input::InputSystem*>(kernel_->emulator()->input_system());
++    input::X_INPUT_STATE pad{};
++    const bool down = input && input->GetState(user_, &pad) == X_ERROR_SUCCESS &&
++                      (pad.gamepad.buttons & input::X_INPUT_GAMEPAD_B);
++    // Wait for release so the same B press cannot also leave the ranked lobby.
++    dismiss |= held_ && !down;
++    held_ = down;
++    const double age = ImGui::GetTime() - opened_at_;
++    if (age > 15) ImGui::TextDisabled("Closing in %d s", int(30 - age));
++    if ((dismiss && age > .15) || age >= 30) {
++      ImGui::CloseCurrentPopup();
++      Close();
++    }
++    ImGui::EndPopup();
++  }
++
++ private:
++  KernelState* kernel_;
++  uint32_t user_;
++  standings::Record record_;
++  unsigned place_;
++  bool opened_ = false, held_ = false;
++  double opened_at_ = 0;
++};
++
++u32 SvrShowGamerCard_entry(u32 user, u64 target, u32) {
++  auto* kernel = REX_KERNEL_STATE();
++  auto* context = kernel->emulator()->app_context();
++  auto* drawer = kernel->emulator()->imgui_drawer();
++  // Returning an error keeps SvR out of its waiting state if displaying a card fails.
++  if (!drawer || !context || REXCVAR_GET(headless)) return X_ERROR_FUNCTION_FAILED;
++  auto card = standings::server.localProfile(4);
++  if (!card.id) {
++    card.id = kernel->user_profile()->xuid();
++    card.name = kernel->user_profile()->name();
++  }
++  const uint64_t requested = target ? uint64_t(target) : card.id;
++  unsigned place = 0;
++  auto rows = standings::server.board(4);
++  if (requested != card.id) {
++    card = {};
++    card.name = "LAN player";
++    card.id = requested;
++  }
++  for (unsigned i = 0; i < rows.size(); ++i) {
++    if (rows[i].id != requested) continue;
++    const auto name = card.name;
++    card = rows[i];
++    if (requested == kernel->user_profile()->xuid()) card.name = name;
++    place = i+1;
++    break;
++  }
++  int idle = 0;
++  if (!xam_dialogs_shown_.compare_exchange_strong(idle, 1)) return X_ERROR_FUNCTION_FAILED;
++  const uint32_t index = user < 4 ? user : 0;
++  if (!context->CallInUIThreadDeferred([drawer, kernel, index, card, place]() {
++        auto* dialog = new SvrGamerCard(drawer, kernel, index, card, place);
++        dialog->set_close_callback([kernel]() {
++          --xam_dialogs_shown_;
++          kernel->BroadcastNotification(0x9, false);
++          REXKRNL_INFO("SvR gamercard closed");
++        });
++        kernel->BroadcastNotification(0x9, true);
++        REXKRNL_INFO("SvR gamercard opened, overall rank {}", place);
++      })) {
++    --xam_dialogs_shown_;
++    return X_ERROR_FUNCTION_FAILED;
++  }
++  return X_ERROR_SUCCESS;
++}
++
+ u32 XamShowPartyUI_entry(u32 r3, u32 r4) {
+   return X_ERROR_FUNCTION_FAILED;
+ }
+@@ -614,7 +741,7 @@ REX_EXPORT_STUB(__imp__XamShowFriendsUIp);
+ REX_EXPORT_STUB(__imp__XamShowGameInviteUI);
+ REX_EXPORT_STUB(__imp__XamShowGameVoiceChannelUI);
+ REX_EXPORT_STUB(__imp__XamShowGamerCardUI);
+-REX_EXPORT_STUB(__imp__XamShowGamerCardUIForXUID);
++REX_EXPORT(__imp__XamShowGamerCardUIForXUID, rex::kernel::xam::SvrShowGamerCard_entry)
+ REX_EXPORT_STUB(__imp__XamShowGamerCardUIForXUIDp);
+ REX_EXPORT_STUB(__imp__XamShowGamesUI);
+ REX_EXPORT_STUB(__imp__XamShowGenericOnlineAppUI);
 diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
 index 9be10c0..2cbb21a 100644
 --- a/src/kernel/xam/xam_user.cpp
