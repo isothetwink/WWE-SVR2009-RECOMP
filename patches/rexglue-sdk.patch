@@ -332,6 +332,41 @@ index d939d62..ac8fe12 100644
    State state_;
    PlaybackClient playback_client_;
    PlaybackMode playback_mode_;
+diff --git a/include/rex/net/rexnet.h b/include/rex/net/rexnet.h
+index b58c699..6d349ee 100644
+--- a/include/rex/net/rexnet.h
++++ b/include/rex/net/rexnet.h
+@@ -285,6 +285,7 @@ class RexNet {
+   std::optional<std::array<uint8_t, 16>> current_session_id();
+ 
+   struct SessionResult {
++    std::vector<uint8_t> match_data;
+     RexNetPeerId host;
+     std::array<uint8_t, 16> session_id;
+     uint8_t slots_total = 0;
+diff --git a/include/rex/net/rexnet_ffi.h b/include/rex/net/rexnet_ffi.h
+index 621c295..cf8a44f 100644
+--- a/include/rex/net/rexnet_ffi.h
++++ b/include/rex/net/rexnet_ffi.h
+@@ -459,6 +459,18 @@ void rexnet_friend_remove(struct RexNetHandle *handle, const struct RexNetPeerId
+  * `handle` from [`rexnet_init`]; `session_id` must point to 16 bytes
+  * (allocated by the shim; surfaced to the guest as XNKID+XNKEY).
+  */
++void rexnet_svr_session_create(struct RexNetHandle *handle,
++                               const uint8_t *session_id,
++                               uint8_t slots_total,
++                               uint8_t slots_open,
++                               bool is_public,
++                               const uint8_t *data,
++                               uint32_t len);
++
++/**
++ * # Safety
++ * Valid engine handle and readable 16-byte session ID.
++ */
+ void rexnet_session_create(struct RexNetHandle *handle,
+                            const uint8_t *session_id,
+                            uint8_t slots_total,
 diff --git a/include/rex/net/svr_lan.h b/include/rex/net/svr_lan.h
 new file mode 100644
 index 0000000..9fa37af
@@ -475,6 +510,111 @@ index 0000000..e3e4f25
 +inline bool LocalDestination(uint32_t ip, uint32_t current, uint32_t initial) {
 +  return ip == current || ip == initial || ip == 0x7F000001u;
 +}
++} // namespace rex::lan
++
+diff --git a/include/rex/net/svr_match.h b/include/rex/net/svr_match.h
+new file mode 100644
+index 0000000..00b2a94
+--- /dev/null
++++ b/include/rex/net/svr_match.h
+@@ -0,0 +1,99 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <vector>
++
++namespace rex::lan {
++// Only SvR's integer matchmaking properties, never guest pointers or profile data.
++struct MatchInfo {
++  static unsigned width(uint32_t key) {
++    if (key == 0x20000064) return 8;
++    if ((key >= 0x10000065 && key <= 0x10000070) ||
++        (key >= 0x1000007e && key <= 0x1000008a)) return 4;
++    return 0;
++  }
++  static bool context(uint32_t key) {
++    return key == 0 || key == 1 || key == 0x800a || key == 0x800b;
++  }
++  static void put(uint8_t* p, uint32_t x) {
++    for(int i=3;i>=0;--i) {p[i]=uint8_t(x); x>>=8;}
++  }
++  static uint32_t get(const uint8_t* p) {
++    return (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|p[3];
++  }
++  std::map<uint32_t,std::vector<uint8_t>> properties;
++  std::map<uint32_t,uint32_t> contexts;
++
++  std::vector<uint8_t> encode() const {
++    std::vector<uint8_t> data(8+properties.size()*12+contexts.size()*8);
++    put(data.data(),uint32_t(properties.size()));
++    put(data.data()+4,uint32_t(contexts.size()));
++    auto* p=data.data()+8;
++    for (auto& [key,value]:properties) {
++      put(p,key);
++      std::memcpy(p+4,value.data(),width(key));
++      p+=12;
++    }
++    for (auto [key,value]:contexts) {put(p,key);put(p+4,value);p+=8;}
++    return data;
++  }
++  static MatchInfo decode(const std::vector<uint8_t>& data) {
++    MatchInfo result;
++    if (data.size()<8) return {};
++    auto* p=data.data();
++    auto np=get(p), nc=get(p+4);
++    if(np>26 || nc>4 || data.size()!=8+12*np+8*nc) return {};
++    p+=8;
++    for(unsigned i=0;i<np;++i,p+=12) {
++      auto key=get(p);
++      auto n=width(key);
++      if(!n || result.properties.count(key)) return {};
++      result.properties[key]={p+4,p+4+n};
++    }
++    for(unsigned i=0;i<nc;++i,p+=8) {
++      auto key=get(p);
++      if(!context(key) || result.contexts.count(key)) return {};
++      result.contexts[key]=get(p+4);
++    }
++    return result;
++  }
++  unsigned bytes() const {return unsigned(properties.size()*24+contexts.size()*8);}
++  // XUSER_PROPERTY is 24 bytes with a type byte at +8 and a value at +16.
++  void write(uint8_t* entry,uint8_t* out,uint32_t guest) const {
++    put(entry+76,uint32_t(properties.size()));
++    put(entry+80,uint32_t(contexts.size()));
++    put(entry+84,properties.empty()?0:guest);
++    for(auto& [key,value]:properties) {
++      std::memset(out,0,24);
++      put(out,key);out[8]=uint8_t(key>>28);
++      std::memcpy(out+16,value.data(),width(key));
++      guest+=24;out+=24;
++    }
++    put(entry+88,contexts.empty()?0:guest);
++    for(auto [key,value]:contexts) {put(out,key);put(out+4,value);out+=8;}
++  }
++};
++struct MatchSettings {
++  std::mutex mutex;
++  MatchInfo values;
++  void property(uint32_t key,const uint8_t* value,uint32_t size) {
++    if (!value || !size || size!=MatchInfo::width(key)) return;
++    std::lock_guard lock(mutex);
++    values.properties[key]={value,value+size};
++  }
++  void context(uint32_t key,uint32_t value) {
++    if (!MatchInfo::context(key)) return;
++    std::lock_guard lock(mutex);
++    values.contexts[key]=value;
++  }
++  std::vector<uint8_t> snapshot() {
++    std::lock_guard lock(mutex);
++    return values.encode();
++  }
++};
++inline MatchSettings settings;
 +} // namespace rex::lan
 +
 diff --git a/include/rex/net/svr_standings.h b/include/rex/net/svr_standings.h
@@ -2607,28 +2747,86 @@ index c7c440d..e71c83d 100644
        return;
      }
 diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
-index ae2be52..efd743b 100644
+index ae2be52..3b1dbe7 100644
 --- a/src/kernel/xam/apps/xgi_app.cpp
 +++ b/src/kernel/xam/apps/xgi_app.cpp
-@@ -11,6 +11,8 @@
+@@ -11,6 +11,9 @@
   * @modified    Ryan Fisher, 2026 - RexNet netplay integration
   */
  
++#include <rex/net/svr_match.h>
 +#include <rex/net/svr_lobby.h>
 +#include <rex/net/svr_standings.h>
  #include <rex/kernel/xam/apps/xgi_app.h>
  #include <rex/logging.h>
  #include <rex/thread.h>
-@@ -173,7 +175,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -64,9 +67,25 @@ static uint32_t MarshalSearchResults(memory::Memory* memory, uint32_t results_pt
+     return 0;
+   }
+   auto* rexnet = net::RexNet::shared();
+-  const uint32_t capacity = (buffer_size - kHeaderSize) / kResultSize;
+-  const uint32_t count =
+-      std::min<uint32_t>({static_cast<uint32_t>(results.size()), max_wanted, capacity});
++  // Reserve the contiguous result table first. Append all property and context
++  // arrays in the guest buffer, keeping each property array 8-byte aligned.
++  std::vector<lan::MatchInfo> details;
++  uint32_t used = kHeaderSize;
++  for (const auto& result : results) {
++    if (details.size() >= max_wanted) break;
++    auto info = lan::MatchInfo::decode(result.match_data);
++    const auto next = uint64_t(used) + kResultSize + info.bytes();
++    const auto aligned = (next + 7) & ~uint64_t(7);
++    if (aligned > buffer_size && !(next <= buffer_size && info.bytes()==0 && details.empty())) {
++      REXKRNL_WARN("SvR search buffer {} bytes, need {}",buffer_size,aligned);
++      break;
++    }
++    used = static_cast<uint32_t>(next);
++    details.push_back(std::move(info));
++  }
++  const uint32_t count = static_cast<uint32_t>(details.size());
++  uint32_t cursor = kHeaderSize + kResultSize*count;
++  if (used > cursor) cursor = (cursor+7u)&~7u;
+ 
+   uint8_t* base = memory->TranslateVirtual(results_ptr);
+   memory::store_and_swap<uint32_t>(base + 0, count);
+@@ -86,12 +105,13 @@ static uint32_t MarshalSearchResults(memory::Memory* memory, uint32_t results_pt
+     memory::store_and_swap<uint32_t>(entry + 64, 0);                  // open private
+     memory::store_and_swap<uint32_t>(entry + 68, filled);             // filled public
+     memory::store_and_swap<uint32_t>(entry + 72, 0);                  // filled private
+-    memory::store_and_swap<uint32_t>(entry + 76, 0);                  // cProperties
+-    memory::store_and_swap<uint32_t>(entry + 80, 0);                  // cContexts
+-    memory::store_and_swap<uint32_t>(entry + 84, 0);                  // pProperties
+-    memory::store_and_swap<uint32_t>(entry + 88, 0);                  // pContexts
++    auto& info = details[i];
++    info.write(entry,base+cursor,results_ptr+cursor);
++    cursor += info.bytes();
++    REXKRNL_INFO("SvR listing {} properties, {} contexts, {}/{} open",
++                 info.properties.size(),info.contexts.size(),result.slots_open,result.slots_total);
+   }
+-  return kHeaderSize + count * kResultSize;
++  return cursor;
+ }
+ #endif  // REXGLUE_ENABLE_REXNET
+ 
+@@ -173,7 +193,8 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
                     context_id, context_value);
  #if REXGLUE_ENABLE_REXNET
        if (auto* rexnet = net::RexNet::shared()) {
 -        // Per-game config maps context ids into presence rich KVs (§11).
 +        // Per-game config maps context ids into presence rich KVs (Â§11).
++        lan::settings.context(context_id, context_value);
          rexnet->OnGuestContext(context_id, context_value);
        }
  #endif
-@@ -273,11 +275,16 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -188,6 +209,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+                    user_index, property_id, value_size, value_ptr);
+ #if REXGLUE_ENABLE_REXNET
+       if (auto* rexnet = net::RexNet::shared(); rexnet && value_ptr && value_size) {
++        lan::settings.property(property_id,memory_->TranslateVirtual(value_ptr),value_size);
+         rexnet->OnGuestProperty(property_id, memory_->TranslateVirtual(value_ptr), value_size);
+       }
+ #endif
+@@ -273,11 +295,16 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
                rexnet->SessionCreate(is_public, static_cast<uint8_t>(std::min(slots_total, 255u)),
                                      static_cast<uint8_t>(std::min(slots_total, 255u)));
            FillSessionInfo(memory_->TranslateVirtual(session_info_ptr), session_id,
@@ -2647,7 +2845,7 @@ index ae2be52..efd743b 100644
            std::random_device rd;
            uint64_t nonce = (uint64_t(rd()) << 32) | rd();
            memory::store_and_swap<uint64_t>(memory_->TranslateVirtual(nonce_ptr), nonce);
-@@ -301,27 +308,30 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -301,27 +328,30 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
  
  #if REXGLUE_ENABLE_REXNET
        if (auto* rexnet = net::RexNet::shared()) {
@@ -2694,7 +2892,7 @@ index ae2be52..efd743b 100644
        return X_E_SUCCESS;
      }
      case 0x000B0014: {
-@@ -335,6 +345,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -335,6 +365,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t flags = memory::load_and_swap<uint32_t>(buffer + 4);
        uint64_t session_nonce = memory::load_and_swap<uint64_t>(buffer + 8);
  
@@ -2702,7 +2900,7 @@ index ae2be52..efd743b 100644
        REXKRNL_DEBUG("XSessionStart({:08X}, {:08X}, {:016X})", obj_ptr, flags, session_nonce);
  
        return X_STATUS_SUCCESS;
-@@ -434,7 +445,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -434,7 +465,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t reserved2 = memory::load_and_swap<uint32_t>(buffer + 16);
        uint32_t reserved3 = memory::load_and_swap<uint32_t>(buffer + 20);
  
@@ -2711,7 +2909,7 @@ index ae2be52..efd743b 100644
                      details_buffer_size, session_details_ptr, reserved1, reserved2, reserved3);
  
        return X_E_SUCCESS;
-@@ -487,7 +498,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -487,7 +518,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t results_buffer_size = memory::load_and_swap<uint32_t>(buffer + 20);
        uint32_t results_ptr = memory::load_and_swap<uint32_t>(buffer + 24);
  
@@ -2720,7 +2918,7 @@ index ae2be52..efd743b 100644
                      obj_ptr, flags, session_nonce, session_duration_sec, results_buffer_size,
                      results_ptr);
  
-@@ -534,7 +545,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -534,7 +565,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
            results.push_back(result);
          } else if (auto acc = rexnet->accepted_invite();
                     acc && !std::memcmp(acc->session_id.data(), xnkid, 8)) {
@@ -2729,7 +2927,7 @@ index ae2be52..efd743b 100644
            // advertise a different session id for the host, but the invite
            // carries the one the title is searching for. Resolve via the
            // recorded invite host + join material.
-@@ -615,23 +626,36 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -615,23 +646,36 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t results_size = memory::load_and_swap<uint32_t>(buffer + 20);
        uint32_t results_ptr = memory::load_and_swap<uint32_t>(buffer + 24);
  
@@ -3867,10 +4065,44 @@ index 9be10c0..2cbb21a 100644
  REX_EXPORT_STUB(__imp__XamUserFlushLogonQueue);
  REX_EXPORT_STUB(__imp__XamUserGetAge);
 diff --git a/src/rexnet/core/src/engine.rs b/src/rexnet/core/src/engine.rs
-index fa7b518..2e70082 100644
+index fa7b518..15d201b 100644
 --- a/src/rexnet/core/src/engine.rs
 +++ b/src/rexnet/core/src/engine.rs
-@@ -1013,13 +1013,13 @@ struct Behaviour {
+@@ -459,7 +459,7 @@ pub enum Command {
+     ShardJoin { shard_id: [u8; 16] },
+     /// Register the local session (id allocated by the shim). Public
+     /// sessions additionally publish a DHT provider record (§10).
+-    SessionCreate { id: [u8; 16], slots_total: u8, slots_open: u8, is_public: bool },
++    SessionCreate { id: [u8; 16], slots_total: u8, slots_open: u8, is_public: bool, match_data: Vec<u8> },
+     SessionDelete,
+     /// Set the local session's join token (0 = none): a query carrying it is
+     /// served a private descriptor and its sender is remembered as invited.
+@@ -527,6 +527,7 @@ pub enum Event {
+     InviteFailed { peer: PeerId, message: String },
+     PunchResult { peer: PeerId, ok: bool },
+     SessionFound {
++        match_data: Vec<u8>,
+         host: PeerId,
+         session_id: [u8; 16],
+         slots_total: u8,
+@@ -632,6 +633,8 @@ struct SessionQuery {
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ struct SessionDescMsg {
++    #[serde(default)]
++    match_data: Vec<u8>,
+     schema: u8, // = 1
+     session_id: [u8; 16],
+     title_id: u32,
+@@ -641,6 +644,7 @@ struct SessionDescMsg {
+ }
+ 
+ struct LocalSession {
++    match_data: Vec<u8>,
+     id: [u8; 16],
+     slots_total: u8,
+     slots_open: u8,
+@@ -1013,13 +1017,13 @@ struct Behaviour {
      limits: connection_limits::Behaviour,
      identify: identify::Behaviour,
      kad: kad::Behaviour<MemoryStore>,
@@ -3886,7 +4118,7 @@ index fa7b518..2e70082 100644
      relay_client: relay::client::Behaviour,
      /// Circuit-v2 relay *server* (§9 torrent model): every node offers to relay
      /// for other RexNet nodes (never the public DHT's peers; see
-@@ -1116,9 +1116,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+@@ -1116,9 +1120,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
                      MemoryStore::new(local_id),
                      kad::Config::new(kad::PROTOCOL_NAME),
                  ),
@@ -3898,7 +4130,7 @@ index fa7b518..2e70082 100644
                  relay_client,
                  relay_server: relay::Behaviour::new(local_id, rexnet_relay_config(relay_gate)),
                  dcutr: dcutr::Behaviour::new(local_id),
-@@ -1193,12 +1193,10 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+@@ -1193,12 +1197,10 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
      };
      swarm.behaviour_mut().kad.set_mode(Some(kad_mode));
  
@@ -3914,7 +4146,7 @@ index fa7b518..2e70082 100644
          let addr: Multiaddr = addr.parse()?;
          if let Err(err) = swarm.listen_on(addr.clone()) {
              tracing::warn!(%addr, %err, "listen failed");
-@@ -1256,11 +1254,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+@@ -1256,11 +1258,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
      // forwards inbound packets so the main loop can select! without
      // borrowing the socket.
      let game_socket =
@@ -3928,7 +4160,7 @@ index fa7b518..2e70082 100644
      let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
      let (evt_tx, evt_rx) = mpsc::unbounded_channel::<Event>();
      let evt_notify = Arc::new(Notify::new());
-@@ -1666,8 +1662,20 @@ impl Engine {
+@@ -1666,8 +1666,20 @@ impl Engine {
              tokio::time::interval_at(now + FRIEND_RETRY_INTERVAL, FRIEND_RETRY_INTERVAL);
          let mut recovery_tick =
              tokio::time::interval_at(now + PEER_RECOVERY_TICK, PEER_RECOVERY_TICK);
@@ -3949,28 +4181,140 @@ index fa7b518..2e70082 100644
                  cmd = cmd_rx.recv() => {
                      let Some(cmd) = cmd else { break };
                      if !self.handle_command(cmd) {
-@@ -4074,6 +4082,8 @@ impl Engine {
+@@ -2836,10 +2848,11 @@ impl Engine {
+         if !self.tunneled_peers.insert(peer) {
+             return;
+         }
+-        tracing::warn!(
+-            %peer,
+-            "punch failed; game traffic falling back to the control tunnel (degraded)"
+-        );
++        if self.force_tunnel {
++            tracing::info!(%peer, "SvR LAN game route enabled");
++        } else {
++            tracing::warn!(%peer, "punch failed; game traffic falling back to the control tunnel (degraded)");
++        }
+         self.emit(Event::Degraded { peer });
+         self.flush_pending_datagrams(peer, None);
+         self.game_path_recovered(peer, "tunnel");
+@@ -3676,7 +3689,7 @@ impl Engine {
+                 // accept needs goes with the reply (send_invite_now).
+                 self.invite_send(peer, msg);
+             }
+-            Command::SessionCreate { id, slots_total, slots_open, is_public } => {
++            Command::SessionCreate { id, slots_total, slots_open, is_public, match_data } => {
+                 tracing::info!(
+                     session_id = %hex16(&id), slots_total, slots_open, is_public,
+                     "session created"
+@@ -3685,7 +3698,7 @@ impl Engine {
+                 // last one is invited to this one.
+                 self.invited.clear();
+                 self.local_session =
+-                    Some(LocalSession { id, slots_total, slots_open, is_public, join_token: 0 });
++                    Some(LocalSession { match_data, id, slots_total, slots_open, is_public, join_token: 0 });
+                 if is_public {
+                     let key = kad::RecordKey::new(&crate::protocol::session_key(self.title_id));
+                     if let Err(err) = self.swarm.behaviour_mut().kad.start_providing(key) {
+@@ -4074,6 +4087,11 @@ impl Engine {
                      .any(|p| p.as_ref() == crate::protocol::SHARD)
                  {
                      self.remember_peer_routes(peer_id, info.listen_addrs.iter().cloned());
 +                    // The private LAN standings need a route before match discovery.
-+                    if std::env::var_os("SVR_LAN_IP").is_some() { self.announce_peer(peer_id); }
++                    if self.force_tunnel && std::env::var_os("SVR_LAN_IP").is_some() {
++                        self.announce_peer(peer_id);
++                        self.tunnel_fallback(peer_id);
++                    }
                      if self.rexnet_peers.insert(peer_id) {
                          tracing::info!(%peer_id, "rexnet peer identified");
                          // Late arrivals matter: if we already hold a shard and
+@@ -4179,6 +4197,7 @@ impl Engine {
+                         .as_ref()
+                         .filter(|s| s.is_public || invited)
+                         .map(|s| SessionDescMsg {
++                            match_data: s.match_data.clone(),
+                             schema: 1,
+                             session_id: s.id,
+                             title_id: self.title_id,
+@@ -4196,6 +4215,7 @@ impl Engine {
+                             // search result / join material.
+                             self.announce_peer(peer);
+                             self.emit(Event::SessionFound {
++                                match_data: desc.match_data,
+                                 host: peer,
+                                 session_id: desc.session_id,
+                                 slots_total: desc.slots_total,
+diff --git a/src/rexnet/core/src/ffi.rs b/src/rexnet/core/src/ffi.rs
+index ca62a73..13a214d 100644
+--- a/src/rexnet/core/src/ffi.rs
++++ b/src/rexnet/core/src/ffi.rs
+@@ -485,13 +485,17 @@ fn fill_event(out: &mut RexNetEvent, event: Event) {
+             out.peer = RexNetPeerId::from_peer(&peer);
+             out.flag = ok as u8;
+         }
+-        Event::SessionFound { host, session_id, slots_total, slots_open, requires_invite } => {
++        Event::SessionFound { host, session_id, slots_total, slots_open, requires_invite, match_data } => {
+             out.kind = RexNetEventKind::SessionFound as u32;
+             out.peer = RexNetPeerId::from_peer(&host);
+             out.port = u16::from(slots_total);
+             out.src_port = u16::from(slots_open);
+             out.flag = requires_invite as u8;
+-            set_data(out, &session_id);
++            let mut payload = session_id.to_vec();
++            if match_data.len() <= REXNET_EVENT_DATA_MAX - 16 {
++                payload.extend_from_slice(&match_data);
++            }
++            set_data(out, &payload);
+         }
+         Event::Datagram { virtual_ip, src_port, dst_port, data } => {
+             out.kind = RexNetEventKind::Datagram as u32;
+@@ -1001,6 +1005,24 @@ pub unsafe extern "C" fn rexnet_friend_remove(
+ /// `handle` from [`rexnet_init`]; `session_id` must point to 16 bytes
+ /// (allocated by the shim; surfaced to the guest as XNKID+XNKEY).
+ #[no_mangle]
++pub unsafe extern "C" fn rexnet_svr_session_create(
++    handle: *mut RexNetHandle, session_id: *const u8, slots_total: u8, slots_open: u8,
++    is_public: bool, data: *const u8, len: u32,
++) {
++    with_handle(handle, |h| {
++        if session_id.is_null() || data.is_null() || len as usize > REXNET_EVENT_DATA_MAX - 16 {
++            return;
++        }
++        let mut id = [0u8; 16];
++        id.copy_from_slice(std::slice::from_raw_parts(session_id, 16));
++        let match_data = std::slice::from_raw_parts(data, len as usize).to_vec();
++        let _ = h.cmd_tx.send(Command::SessionCreate { id, slots_total, slots_open, is_public, match_data });
++    });
++}
++
++/// # Safety
++/// Valid engine handle and readable 16-byte session ID.
++#[no_mangle]
+ pub unsafe extern "C" fn rexnet_session_create(
+     handle: *mut RexNetHandle,
+     session_id: *const u8,
+@@ -1014,7 +1036,7 @@ pub unsafe extern "C" fn rexnet_session_create(
+         }
+         let mut id = [0u8; 16];
+         id.copy_from_slice(std::slice::from_raw_parts(session_id, 16));
+-        let _ = h.cmd_tx.send(Command::SessionCreate { id, slots_total, slots_open, is_public });
++        let _ = h.cmd_tx.send(Command::SessionCreate { id, slots_total, slots_open, is_public, match_data: Vec::new() });
+     });
+ }
+ 
 diff --git a/src/rexnet/rexnet.cpp b/src/rexnet/rexnet.cpp
-index 6c2b234..61e72f8 100644
+index 6c2b234..d401137 100644
 --- a/src/rexnet/rexnet.cpp
 +++ b/src/rexnet/rexnet.cpp
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,8 @@
   * @license     BSD 3-Clause License
   *              See LICENSE file in the project root for full license text.
   */
++#include <rex/net/svr_match.h>
 +#include <rex/net/svr_standings.h>
  #include "rex/net/rexnet.h"
  
  #include <algorithm>
-@@ -29,7 +30,7 @@
+@@ -29,7 +31,7 @@
  REXCVAR_DEFINE_BOOL(rexnet, true, "RexNet", "Enable the RexNet netplay module (when built in)");
  REXCVAR_DEFINE_STRING(rexnet_display_name, "", "RexNet",
                        "Self-asserted display name shown to friends (max 32 bytes)");
@@ -3979,7 +4323,33 @@ index 6c2b234..61e72f8 100644
                        "DHT bootstrap: 'amino' (public IPFS set), 'none', or "
                        "comma-separated multiaddrs");
  REXCVAR_DEFINE_BOOL(rexnet_syslink, false, "RexNet",
-@@ -467,6 +468,8 @@ std::array<uint8_t, 16> RexNet::SessionCreate(bool is_public, uint8_t slots_tota
+@@ -421,6 +423,7 @@ void RexNet::RaiseNotice(Notice notice) {
+ }
+ 
+ bool RexNet::Connect(uint32_t virtual_ip) {
++  bool linked = false;
+   RexNetPeerId peer;
+   {
+     std::lock_guard lock(mutex_);
+@@ -429,13 +432,16 @@ bool RexNet::Connect(uint32_t virtual_ip) {
+       return false;
+     }
+     peer = *found;
++    uint8_t key[20];
++    OnlineKey(peer, key);
++    linked = control_linked_[std::string(reinterpret_cast<const char*>(key),20)];
+     auto it = statuses_.find(virtual_ip);
+     if (it != statuses_.end() && it->second.status == ConnectStatus::kConnected) {
+       return true;  // already up (punched or over the tunnel)
+     }
+     statuses_[virtual_ip] = PeerLink{ConnectStatus::kPending, false};
+   }
+-  rexnet_connect_peer(handle_, &peer);
++  if (!linked) rexnet_connect_peer(handle_, &peer);
+   // If the control connection already exists no PeerConnected event will
+   // fire, so kick the punch here as well (idempotent in core).
+   rexnet_punch_peer(handle_, &peer);
+@@ -467,6 +473,8 @@ std::array<uint8_t, 16> RexNet::SessionCreate(bool is_public, uint8_t slots_tota
        uint32_t word = rd();
        std::memcpy(id.data() + i, &word, 4);
      }
@@ -3988,7 +4358,20 @@ index 6c2b234..61e72f8 100644
      // The join token: what proves a joiner holds material the host handed
      // out. Seeded from the device, never 0 (0 = no token).
      std::mt19937_64 rng(rd());
-@@ -1972,6 +1975,7 @@ void RexNet::Pump() {
+@@ -490,7 +498,11 @@ std::array<uint8_t, 16> RexNet::SessionCreate(bool is_public, uint8_t slots_tota
+     rich_kvs_[kRichKeySessionId] = std::move(rich);
+     PushRichLocked();
+   }
+-  rexnet_session_create(handle_, id.data(), slots_total, slots_open, is_public);
++  const auto details = lan::settings.snapshot();
++  rexnet_svr_session_create(handle_, id.data(), slots_total, slots_open, is_public,
++                            details.data(), static_cast<uint32_t>(details.size()));
++  REXNET_INFO("SvR advertised {} properties, {} contexts",
++              lan::MatchInfo::get(details.data()),lan::MatchInfo::get(details.data()+4));
+   if (rexnet_session_set_join_token(handle_, token) != 0) {
+     REXNET_WARN("session: the core refused the join token; joins by material will not resolve");
+   }
+@@ -1972,6 +1984,7 @@ void RexNet::Pump() {
    }
    const auto now = std::chrono::steady_clock::now();
    Housekeep(now);
@@ -3996,16 +4379,7 @@ index 6c2b234..61e72f8 100644
    // Discord's IPC is not delivery work: at most 4 Hz, never per event wake.
    if (now - discord_last_pump_ >= kDiscordPumpInterval) {
      discord_last_pump_ = now;
-@@ -2020,7 +2024,7 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
-       // for the game plane, so kick the punch now (§8.4). Also punch
-       // for inbound connections we never called Connect() on — the
-       // remote side is about to do the same and duplicates are cheap.
--      if (pending) {
-+      if (pending || std::getenv("SVR_LAN_IP")) {
-         rexnet_punch_peer(handle_, &event.peer);
-       }
-       break;
-@@ -2064,6 +2068,11 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
+@@ -2064,6 +2077,11 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
        break;
      }
      case REXNET_EVENT_DATAGRAM: {
@@ -4017,6 +4391,15 @@ index 6c2b234..61e72f8 100644
        DatagramSink sink;
        {
          std::lock_guard lock(mutex_);
+@@ -2409,6 +2427,8 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
+       result.host = event.peer;
+       if (event.data_len >= 16) {
+         std::memcpy(result.session_id.data(), event.data, 16);
++        if (event.data_len <= sizeof(event.data))
++          result.match_data.assign(event.data+16, event.data+event.data_len);
+       }
+       result.slots_total = static_cast<uint8_t>(event.port);
+       result.slots_open = static_cast<uint8_t>(event.src_port);
 diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
 index 058081e..2548da1 100644
 --- a/src/system/kernel_state.cpp
