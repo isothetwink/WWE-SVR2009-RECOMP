@@ -6,9 +6,39 @@ This experimental fork uses the RexNet branch of ReXGlue. The networking runtime
 
 Two local game processes have identified each other with the transport, and the network test exchanged packets after discovering a session. A complete match through the Xbox LIVE menus across two PCs still needs testing.
 
+## Private leaderboards (experimental)
+
+Use matching builds on a trusted VPN. Press F6, set one PC to Host and
+the other to Join, save and restart. Expand Leaderboards in F6. The host
+runs the records service while the game is online. It uses the existing
+RexNet connection over UDP 30740. No additional program or account is needed.
+The F6 name, local player ID and standings are shared with connected peers.
+Use a private group. Reports are self-reported and there is no anti-cheat.
+
+Try Xbox LIVE > Ranked Match. After a match, stay connected for a few seconds
+and check both F6 panels and the original leaderboard screens. Check game.log
+for "SvR standings session flags" and "SvR stats view" if no result appears.
+Use the same host each time. Back up svr2009-standings.txt next to the
+host executable while the game is closed. To move standings to a different
+host copy that file. Keep each PC's own RexNet identity.
+
+The original stats definitions map views 4, 6, 7, 8, 9 and 10 to Overall,
+One on One, Two on Two, Three Man, Four Man and Weekly. Each view depends on
+the game reporting that view. Weekly switches on Monday at 00:00 UTC.
+The service accepts local profile writes for sessions with the stats flag
+(0x10), once per player, view and session round. It treats match counts,
+wins, losses, draws, DQs and disconnects as increments. It uses the latest
+reported rating and Superstar Rank. Standings sort by rating, then Superstar
+Rank, then wins. These aggregation and tie rules are provisional. No historic
+Xbox data is included. Missing rank values are not inferred from wins.
+
+Two-process testing uses simulated results. The original menu flow, arbitration,
+real match submissions and original scoring rules still need verification.
+
+
 ## Upstream documentation
 
-# WWE SmackDown vs. Raw 2009 — native PC, Linux & Steam Deck
+# WWE SmackDown vs. Raw 2009 â€” native PC, Linux & Steam Deck
 
 The Xbox 360 version of **WWE SmackDown vs. Raw 2009**, recompiled to run natively on Windows, Linux
 and the Steam Deck: no emulator, **60 fps**, up to **8K**.
@@ -54,7 +84,7 @@ what it needs to run well on today's hardware. Mods are up to you ([Mods](#mods)
   matches and menus alike, with nothing stretched.
 - **Smooth on lower-end PCs too:** no first-time stutters, and far less work per frame.
 - **Matches load in about 20 seconds** instead of nearly a minute.
-- **Play in your language:** English, Español, Français, Deutsch or Italiano.
+- **Play in your language:** English, EspaÃ±ol, FranÃ§ais, Deutsch or Italiano.
 - **Your own entrance music** ([User Playlist](#your-own-entrance-music-user-playlist)) and
   **your own DLC superstars** ([DLC](#dlc-optional)).
 - **Mods,** such as yumboy11's **SVR09+** ([Mods](#mods)): extract them into the `mods` folder and
@@ -83,17 +113,17 @@ what it needs to run well on today's hardware. Mods are up to you ([Mods](#mods)
 </p>
 
 - **v4.0.3:** The game's Vibration option stays off once you save it (issue #22).
-- **v4.0.1 – v4.0.2:** Titantrons that mods add now play (SVR09+'s Godfather), and the settings
+- **v4.0.1 â€“ v4.0.2:** Titantrons that mods add now play (SVR09+'s Godfather), and the settings
   menu's help text is easier to read.
 - **v4.0:** PlayStation and keyboard button prompts in the menus, loading tips and matches; a new
   **Controls** page where you set your own keys; the intros can be skipped.
 - **v3.0:** **Mods,** with support for yumboy11's SVR09+ 1.1: Divas in every match type and the
   Royal Rumble, any title on anyone, and more ([Mods](#mods)).
 - **v2.2:** **Unlock everything** in one setting.
-- **v2.1 – v2.1.1:** 16:10, 21:9 and 32:9 screen shapes that fill the whole game.
-- **v2.0 – v2.0.4:** Any resolution from 480p up to 8K, blur settings and sharper matches; voice and
+- **v2.1 â€“ v2.1.1:** 16:10, 21:9 and 32:9 screen shapes that fill the whole game.
+- **v2.0 â€“ v2.0.4:** Any resolution from 480p up to 8K, blur settings and sharper matches; voice and
   commentary lines end cleanly; Shift, Ctrl and Alt work as keyboard buttons.
-- **v1.0 – v1.0.1:** Play in English, Español, Français, Deutsch or Italiano, and Road to
+- **v1.0 â€“ v1.0.1:** Play in English, EspaÃ±ol, FranÃ§ais, Deutsch or Italiano, and Road to
   WrestleMania captions stay in sync at 60 fps.
 
 Every release and what changed:
@@ -126,7 +156,7 @@ ID `7AFA4596`, about 7.3 GB).
   **Edge blur**, **Background blur**, FPS counter, sound, **Language**, **Unlock everything**,
   **Intros**, **Controls** (button prompts, keyboard and mouse, controllers), CPU priority and
   updates. Saved in `svr2009.toml`.
-- **Language:** the game's text and menus in English, Español, Français, Deutsch or Italiano (the
+- **Language:** the game's text and menus in English, EspaÃ±ol, FranÃ§ais, Deutsch or Italiano (the
   commentary is English only, as on the disc). Pick one and press A twice to restart straight
   into it.
 - **Unlock everything:** every superstar, arena, attire and other reward is available. Best treated
