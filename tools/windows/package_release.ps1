@@ -104,7 +104,7 @@ Good to know:
 # instead under Proton (Steam Deck, Linux) or when the Graphics API setting says Vulkan.
 Copy-Item "$BuildD3D12\$Id.exe" "$Out\$Id.exe"
 Copy-Item "$Build\$Id.exe" "$Out\$($Id)_vulkan.exe"
-foreach ($f in "rexruntime.dll", "rexgpu-xenos.dll") { Copy-Item "$Build\$f" $Out }
+foreach ($f in "rexruntime.dll", "rexgpu-xenos.dll", "TracyClient.dll") { Copy-Item "$Build\$f" $Out }
 # Microsoft's shader compiler, for any Direct3D 12 shader variant without a prebuilt copy.
 foreach ($f in "dxcompiler.dll", "dxil.dll") { Copy-Item "$BuildD3D12\$f" $Out }
 Copy-Item "$Build\fonts" $Out -Recurse

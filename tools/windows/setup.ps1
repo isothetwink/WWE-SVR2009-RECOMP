@@ -23,7 +23,7 @@ $Root = (Resolve-Path "$PSScriptRoot\..\..").Path
 Set-Location $Root
 $Id = "svr2009"
 # Pinned third-party commits (patches\ apply on top of exactly these).
-$SdkCommit = "c94f5eb"     # ReXGlue SDK v0.10.0
+$SdkCommit = "5232a6b911e834b658023fc9cea86fb5ad37b873"  # ReXGlue with RexNet
 $PlumeCommit = "e0c8871"   # zolaware/plume
 $XenosCommit = "339af41"   # zolaware/reblue-XenosRecomp
 
@@ -53,7 +53,7 @@ function Fetch($url, $dir, $commit, $patch) {
 # --- 1. Tools ------------------------------------------------------------------
 if (-not $SkipInstall) {
   Step "Installing build tools (winget)"
-  $packages = @("Git.Git", "Kitware.CMake", "Ninja-build.Ninja", "LLVM.LLVM", "Python.Python.3.12", "7zip.7zip")
+  $packages = @("Git.Git", "Kitware.CMake", "Ninja-build.Ninja", "LLVM.LLVM", "Python.Python.3.12", "7zip.7zip", "Rustlang.Rustup")
   foreach ($pkg in $packages) {
     winget list --id $pkg -e --accept-source-agreements | Out-Null
     if ($LASTEXITCODE -ne 0) {
@@ -76,15 +76,21 @@ if (-not $SkipInstall) {
 Set-Location $Root
 
 # --- 2. Third-party sources ----------------------------------------------------
-Fetch "https://github.com/rexglue/rexglue-sdk.git" "$Root\third_party\rexglue-sdk" $SdkCommit "$Root\patches\rexglue-sdk.patch"
+Fetch "https://github.com/Loreaxe/rexglue-sdk.git" "$Root\third_party\rexglue-sdk" $SdkCommit "$Root\patches\rexglue-sdk.patch"
 Fetch "https://github.com/zolaware/plume.git" "$Root\third_party\plume" $PlumeCommit "$Root\patches\plume.patch"
 Fetch "https://github.com/zolaware/reblue-XenosRecomp.git" "$Root\third_party\XenosRecomp" $XenosCommit "$Root\patches\xenosrecomp.patch"
 
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+  throw "Rust stable with the x64 MSVC toolchain is required. Install Rustup and reopen PowerShell."
+}
+if (-not (Test-Path "$Root\third_party\rexglue-sdk\include\rex\net\svr_lan.h")) {
+  throw "Use a fresh checkout for the VPN fork. The existing SDK is missing its LAN patch."
+}
 # --- 3. SDK build --------------------------------------------------------------
 if (-not (Test-Path "$Root\sdk\bin\rexglue.exe")) {
   Step "Building ReXGlue SDK (win-amd64 Release) -> sdk\"
   Push-Location "$Root\third_party\rexglue-sdk"
-  Run cmake @("--preset", "win-amd64", "-DREXGLUE_USE_VULKAN=ON",
+  Run cmake @("--preset", "win-amd64", "-DREXGLUE_USE_VULKAN=ON", "-DREXGLUE_ENABLE_REXNET=ON",
               "-DCMAKE_C_COMPILER=$Clang", "-DCMAKE_CXX_COMPILER=$ClangXX",
               "-DCMAKE_INSTALL_PREFIX=$Root\sdk")
   Run cmake @("--build", "out\build\win-amd64", "--config", "Release", "--target", "install", "--parallel")

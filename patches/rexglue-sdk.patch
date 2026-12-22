@@ -332,6 +332,114 @@ index d939d62..ac8fe12 100644
    State state_;
    PlaybackClient playback_client_;
    PlaybackMode playback_mode_;
+diff --git a/include/rex/net/svr_lan.h b/include/rex/net/svr_lan.h
+new file mode 100644
+index 0000000..9fa37af
+--- /dev/null
++++ b/include/rex/net/svr_lan.h
+@@ -0,0 +1,83 @@
++#pragma once
++#include <rex/filesystem.h>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <charconv>
++#include <array>
++#include <vector>
++#include <windows.h>
++#include <iphlpapi.h>
++#pragma comment(lib,"iphlpapi.lib")
++
++namespace rex::lan {
++struct Settings {
++  int mode = 0;
++  std::string name = "Player";
++  std::string local, host;
++};
++inline std::filesystem::path Path() {
++  return rex::filesystem::GetExecutableFolder() / "svr2009-lan.ini";
++}
++inline bool IsAddress(std::string_view value) {
++  for (int i = 0; i < 4; ++i) {
++    auto dot = value.find('.');
++    if ((dot == value.npos) != (i == 3)) return false;
++    auto part = value.substr(0, dot);
++    if (part.empty() || (part.size() > 1 && part[0] == '0')) return false;
++    unsigned number = 0;
++    auto end = part.data() + part.size();
++    auto result = std::from_chars(part.data(), end, number);
++    if (result.ec != std::errc{} || result.ptr != end || number > 255 ||
++        (!i && (number == 0 || number >= 224))) return false;
++    if (i < 3) value.remove_prefix(dot + 1);
++  }
++  return true;
++}
++inline std::vector<std::string> Addresses() {
++  ULONG size = 0;
++  std::vector<std::string> result;
++  if (GetIpAddrTable(nullptr, &size, FALSE) != ERROR_INSUFFICIENT_BUFFER) return result;
++  std::vector<unsigned char> buffer(size);
++  auto* table = reinterpret_cast<MIB_IPADDRTABLE*>(buffer.data());
++  if (GetIpAddrTable(table, &size, FALSE) != NO_ERROR) return result;
++  for (DWORD i = 0; i < table->dwNumEntries; ++i) {
++    auto* bytes = reinterpret_cast<const unsigned char*>(&table->table[i].dwAddr);
++    if (!bytes[0] || bytes[0] == 127 || (bytes[0] == 169 && bytes[1] == 254)) continue;
++    result.push_back(std::to_string(bytes[0]) + "." + std::to_string(bytes[1]) +
++                     "." + std::to_string(bytes[2]) + "." + std::to_string(bytes[3]));
++  }
++  return result;
++}
++inline std::string Validate(const Settings& s) {
++  if (s.mode == 0) return {};
++  if (s.mode != 1 && s.mode != 2) return "Choose Host or Join.";
++  if (s.name.empty() || s.name.size() > 15 || s.name.find_first_not_of(" ") == s.name.npos ||
++      s.name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-") != s.name.npos)
++    return "Use 1-15 letters, numbers, spaces, hyphens or underscores.";
++  if (!IsAddress(s.local)) return "Select your VPN address.";
++  const auto ips = Addresses();
++  if (std::find(ips.begin(), ips.end(), s.local) == ips.end()) return "Connect your VPN and select its address.";
++  if (s.mode == 2 && (!IsAddress(s.host) || s.host == s.local)) return "Enter the other player's VPN IPv4 address.";
++  return {};
++}
++inline Settings Read() {
++  std::ifstream file(Path());
++  Settings s;
++  std::string mode;
++  if (!std::getline(file, mode) || !std::getline(file, s.name) ||
++      !std::getline(file, s.local) || !std::getline(file, s.host)) return {};
++  s.mode = mode == "Host" ? 1 : mode == "Join" ? 2 : 0;
++  return s;
++}
++inline bool Save(const Settings& s) {
++  auto path = Path();
++  auto temp = path;
++  temp += L".tmp";
++  std::ofstream out(temp, std::ios::trunc);
++  out << (s.mode == 1 ? "Host" : s.mode == 2 ? "Join" : "Offline") << '\n'
++      << s.name << '\n' << s.local << '\n' << s.host << '\n';
++  out.close();
++  return out.good() && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
++}
++}
+diff --git a/include/rex/rex_app.h b/include/rex/rex_app.h
+index 6d8a619..3189f02 100644
+--- a/include/rex/rex_app.h
++++ b/include/rex/rex_app.h
+@@ -309,14 +309,6 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
+   std::unique_ptr<ui::ConsoleDialog> console_overlay_;
+   std::unique_ptr<ui::SettingsDialog> settings_overlay_;
+   std::unique_ptr<ui::ImGuiDialog> achievements_overlay_;
+-  // Held as the base type, like achievements_overlay_ above: RexNet is an
+-  // optional module, and naming the concrete dialog here would make this
+-  // header's meaning depend on REXGLUE_ENABLE_REXNET. That define is PRIVATE
+-  // to the runtime and is not exported to consumers, so a header that changed
+-  // shape with it would silently disagree with the library it was built
+-  // against. A unique_ptr is a unique_ptr either way — the layout is
+-  // identical whether or not the module is compiled in.
+-  std::unique_ptr<ui::ImGuiDialog> rexnet_overlay_;
+   std::shared_ptr<ui::AchievementNotificationDialog> achievement_notification_;
+   uint64_t achievement_notification_listener_ = 0;
+   ui::DebugOverlayDialog::FrameStatsProvider frame_stats_provider_;
 diff --git a/include/rex/ui/d3d12/d3d12_util.h b/include/rex/ui/d3d12/d3d12_util.h
 index 364690d..0b88d80 100644
 --- a/include/rex/ui/d3d12/d3d12_util.h
@@ -2426,6 +2534,117 @@ index 1fda053..cbe2b86 100644
  }
  
  u32 XamGetCurrentTitleId_entry() {
+diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
+index 13b60f0..924d5a5 100644
+--- a/src/kernel/xam/xam_net.cpp
++++ b/src/kernel/xam/xam_net.cpp
+@@ -47,6 +47,7 @@
+ #include <rex/runtime.h>
+ #include <rex/net/pseudonym.h>
+ #include <rex/net/rexnet.h>
++#include <rex/net/svr_lan.h>
+ #endif
+ 
+ #if REX_PLATFORM_WIN32
+@@ -276,60 +277,23 @@ void RexNetStartup() {
+     options.listen_port = static_cast<uint16_t>(REXCVAR_GET(rexnet_listen_port));
+     options.game_port = static_cast<uint16_t>(REXCVAR_GET(rexnet_game_port));
+     options.title_id = kernel_state->title_id();
+-    options.display_name = REXCVAR_GET(rexnet_display_name);
+-
++    const auto settings = rex::lan::Read();
++    if (settings.mode == 0) return;
++    const auto error = rex::lan::Validate(settings);
++    if (!error.empty()) {
++      REXKRNL_WARN("VPN LAN offline: {}", error);
++      return;
++    }
++    SetEnvironmentVariableA("SVR_LAN_IP", settings.local.c_str());
++    SetEnvironmentVariableA("SVR_LAN_HOST", settings.mode == 2 ? settings.host.c_str() : nullptr);
++    options.display_name = settings.name;
+     auto user_root = kernel_state->emulator()->user_data_root();
+     options.data_dir = (user_root.empty() ? std::filesystem::path(".") : user_root) / "rexnet";
+ 
+-    // A name set from the F6 overlay (display_name.txt) outlives the
+-    // session and wins over the cvar default.
+-    if (std::ifstream name_file(options.data_dir / "display_name.txt"); name_file.good()) {
+-      std::string saved((std::istreambuf_iterator<char>(name_file)),
+-                        std::istreambuf_iterator<char>());
+-      while (!saved.empty() && (saved.back() == '\n' || saved.back() == '\r')) {
+-        saved.pop_back();
+-      }
+-      if (!saved.empty()) {
+-        options.display_name = saved;
+-      }
+-    }
+-
+-    const std::string bootstrap = REXCVAR_GET(rexnet_bootstrap);
+-    if (bootstrap == "amino") {
+-      options.use_default_bootstrap = true;
+-    } else if (bootstrap == "none") {
+-      options.use_default_bootstrap = false;
+-    } else {
+-      options.use_default_bootstrap = false;
+-      for (size_t pos = 0; pos < bootstrap.size();) {
+-        size_t comma = bootstrap.find(',', pos);
+-        if (comma == std::string::npos)
+-          comma = bootstrap.size();
+-        if (comma > pos) {
+-          options.bootstrap.emplace_back(bootstrap.substr(pos, comma - pos));
+-        }
+-        pos = comma + 1;
+-      }
+-    }
+-
+-    // Per-game configuration (§11.1) is read *before* the engine starts:
+-    // its [network] lists are engine construction parameters, and loading it
+-    // afterwards would leave them silently inert.
+-    std::optional<net::GameConfig> game_config;
+-    auto config_path = kernel_state->emulator()->FindMetadataPath("rexnet.toml");
+-    if (config_path) {
+-      game_config = net::RexNet::LoadGameConfig(*config_path);
+-    }
+-    if (game_config) {
+-      options.relays = game_config->relays;
+-      options.bootstrap.insert(options.bootstrap.end(), game_config->bootstrap.begin(),
+-                               game_config->bootstrap.end());
+-      if (!game_config->bootstrap.empty()) {
+-        // Project-supplied entry points are additional, not a replacement:
+-        // the public set stays unless the user turned it off.
+-        REXKRNL_INFO("rexnet.toml: {} extra bootstrap peer(s)", game_config->bootstrap.size());
+-      }
+-    }
++    // Select only the private peer supplied by the SvR launcher.
++    options.use_default_bootstrap = false;
++    options.force_tunnel = true;
++    options.listen_port = 30740;
+ 
+     auto* rexnet = net::RexNet::InitializeShared(options);
+     if (!rexnet) {
+@@ -410,23 +374,6 @@ void RexNetStartup() {
+       REXKRNL_INFO("XNetStartup: no title XDBF; game name not advertised");
+     }
+ 
+-    // Per-game configuration (design spec §11.1): session model, channel
+-    // mode, presence context mapping, quirks. Found via the runtime's
+-    // per-title metadata discovery.
+-    if (config_path) {
+-      if (game_config) {
+-        rexnet->SetGameConfig(std::move(*game_config));
+-      }
+-    } else {
+-      // WARN, not INFO: for a title that ships one this means every
+-      // per-title behaviour (shard opt-in, advertised_title_id, presence
+-      // mappings) is silently off. Set log level to debug to see the paths
+-      // searched (Runtime::FindMetadataPath).
+-      REXKRNL_WARN(
+-          "XNetStartup: no rexnet.toml found for this title; per-title config "
+-          "(shard, advertised_title_id, presence mappings) is INACTIVE");
+-    }
+-
+     // System Link over RexNet rides the shard subnet -- it IS the virtual LAN
+     // that a title's broadcasts land on (§17.3.6). So turning on rexnet_syslink
+     // implies the ambient shard, even when no rexnet.toml opted into it;
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
 index 5a572ce..f5043b6 100644
 --- a/src/kernel/xam/xam_ui.cpp
@@ -2465,11 +2684,107 @@ index 5a572ce..f5043b6 100644
  }
  
  void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
+diff --git a/src/rexnet/core/src/engine.rs b/src/rexnet/core/src/engine.rs
+index fa7b518..c49dd79 100644
+--- a/src/rexnet/core/src/engine.rs
++++ b/src/rexnet/core/src/engine.rs
+@@ -1013,13 +1013,13 @@ struct Behaviour {
+     limits: connection_limits::Behaviour,
+     identify: identify::Behaviour,
+     kad: kad::Behaviour<MemoryStore>,
+-    mdns: mdns::tokio::Behaviour,
++    mdns: libp2p::swarm::behaviour::toggle::Toggle<mdns::tokio::Behaviour>,
+     autonat: autonat::Behaviour,
+     /// Automatic NAT port mapping (§9 torrent-model reachability). On a
+     /// UPnP/IGD router this opens the listen port unattended, so a peer becomes
+     /// directly dialable without hand-forwarding anything -- the "seed if you
+     /// can" half of the mesh.
+-    upnp: upnp::tokio::Behaviour,
++    upnp: libp2p::swarm::behaviour::toggle::Toggle<upnp::tokio::Behaviour>,
+     relay_client: relay::client::Behaviour,
+     /// Circuit-v2 relay *server* (§9 torrent model): every node offers to relay
+     /// for other RexNet nodes (never the public DHT's peers; see
+@@ -1116,9 +1116,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+                     MemoryStore::new(local_id),
+                     kad::Config::new(kad::PROTOCOL_NAME),
+                 ),
+-                mdns: mdns::tokio::Behaviour::new(mdns::Config::default(), local_id)?,
++                mdns: None.into(),
+                 autonat: autonat::Behaviour::new(local_id, autonat::Config::default()),
+-                upnp: upnp::tokio::Behaviour::default(),
++                upnp: None.into(),
+                 relay_client,
+                 relay_server: relay::Behaviour::new(local_id, rexnet_relay_config(relay_gate)),
+                 dcutr: dcutr::Behaviour::new(local_id),
+@@ -1193,12 +1193,10 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+     };
+     swarm.behaviour_mut().kad.set_mode(Some(kad_mode));
+ 
++    let local: std::net::Ipv4Addr = std::env::var("SVR_LAN_IP")
++        .unwrap_or_else(|_| "127.0.0.1".into()).parse()?;
+     let port = config.listen_port;
+-    for addr in [
+-        format!("/ip4/0.0.0.0/udp/{port}/quic-v1"),
+-        format!("/ip6/::/udp/{port}/quic-v1"),
+-        "/ip4/0.0.0.0/tcp/0".to_string(),
+-    ] {
++    for addr in [format!("/ip4/{local}/udp/{port}/quic-v1")] {
+         let addr: Multiaddr = addr.parse()?;
+         if let Err(err) = swarm.listen_on(addr.clone()) {
+             tracing::warn!(%addr, %err, "listen failed");
+@@ -1256,11 +1254,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+     // forwards inbound packets so the main loop can select! without
+     // borrowing the socket.
+     let game_socket =
+-        Arc::new(UdpSocket::bind(("0.0.0.0", config.game_port)).await?);
++        Arc::new(UdpSocket::bind((local, config.game_port)).await?);
+     tracing::info!(game_port = game_socket.local_addr()?.port(), "game socket bound");
+-    if !config.force_tunnel {
+-        tokio::spawn(map_game_port(game_socket.local_addr()?.port()));
+-    }
++
+     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
+     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<Event>();
+     let evt_notify = Arc::new(Notify::new());
+@@ -1666,8 +1662,20 @@ impl Engine {
+             tokio::time::interval_at(now + FRIEND_RETRY_INTERVAL, FRIEND_RETRY_INTERVAL);
+         let mut recovery_tick =
+             tokio::time::interval_at(now + PEER_RECOVERY_TICK, PEER_RECOVERY_TICK);
++        // Reconnect to the selected VPN host even if the client launched first.
++        let vpn_host = std::env::var("SVR_LAN_HOST").ok()
++            .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
++            .and_then(|ip| format!("/ip4/{ip}/udp/30740/quic-v1").parse::<Multiaddr>().ok());
++        let mut vpn_retry = tokio::time::interval(Duration::from_secs(4));
+         loop {
+             tokio::select! {
++                _ = vpn_retry.tick(), if vpn_host.is_some() => {
++                    if self.swarm.connected_peers().next().is_none() {
++                        if let Some(addr) = &vpn_host {
++                            let _ = self.swarm.dial(addr.clone());
++                        }
++                    }
++                }
+                 cmd = cmd_rx.recv() => {
+                     let Some(cmd) = cmd else { break };
+                     if !self.handle_command(cmd) {
+diff --git a/src/rexnet/rexnet.cpp b/src/rexnet/rexnet.cpp
+index 6c2b234..27b1ded 100644
+--- a/src/rexnet/rexnet.cpp
++++ b/src/rexnet/rexnet.cpp
+@@ -29,7 +29,7 @@
+ REXCVAR_DEFINE_BOOL(rexnet, true, "RexNet", "Enable the RexNet netplay module (when built in)");
+ REXCVAR_DEFINE_STRING(rexnet_display_name, "", "RexNet",
+                       "Self-asserted display name shown to friends (max 32 bytes)");
+-REXCVAR_DEFINE_STRING(rexnet_bootstrap, "amino", "RexNet",
++REXCVAR_DEFINE_STRING(rexnet_bootstrap, "none", "RexNet",
+                       "DHT bootstrap: 'amino' (public IPFS set), 'none', or "
+                       "comma-separated multiaddrs");
+ REXCVAR_DEFINE_BOOL(rexnet_syslink, false, "RexNet",
 diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
-index 697399c..79b6b07 100644
+index 058081e..2548da1 100644
 --- a/src/system/kernel_state.cpp
 +++ b/src/system/kernel_state.cpp
-@@ -1124,6 +1124,13 @@ void KernelState::BroadcastNotification(XNotificationID id, uint32_t data) {
+@@ -1126,6 +1126,13 @@ void KernelState::BroadcastNotification(XNotificationID id, uint32_t data) {
      auto global_lock = global_critical_region_.Acquire();
      REXSYS_DEBUG("BroadcastNotification(id={:#x}, data={}) to {} listeners",
                   static_cast<uint32_t>(id), data, notify_listeners_.size());
@@ -2484,10 +2799,10 @@ index 697399c..79b6b07 100644
    }
    for (const auto& notify_listener : snapshot) {
 diff --git a/src/system/runtime.cpp b/src/system/runtime.cpp
-index c10694c..a1a57c0 100644
+index fe90b42..a586770 100644
 --- a/src/system/runtime.cpp
 +++ b/src/system/runtime.cpp
-@@ -11,6 +11,7 @@
+@@ -13,6 +13,7 @@
  
  #include <rex/chrono/clock.h>
  #include <rex/cvar.h>
@@ -2495,7 +2810,7 @@ index c10694c..a1a57c0 100644
  #include <rex/filesystem/devices/host_path_device.h>
  #include <rex/filesystem/devices/null_device.h>
  #include <rex/filesystem/vfs.h>
-@@ -303,12 +304,21 @@ bool Runtime::SetupVfs() {
+@@ -312,12 +313,21 @@ bool Runtime::SetupVfs() {
      return false;
    }
  
@@ -2672,11 +2987,397 @@ index 28b44a4..2d4430e 100644
 +
  }  // namespace util
  }  // namespace rex::ui::d3d12
+diff --git a/src/ui/overlay/rexnet_overlay.cpp b/src/ui/overlay/rexnet_overlay.cpp
+index 7b7943a..5f0ea22 100644
+--- a/src/ui/overlay/rexnet_overlay.cpp
++++ b/src/ui/overlay/rexnet_overlay.cpp
+@@ -11,6 +11,7 @@
+ #include <rex/ui/overlay/rexnet_overlay.h>
+ 
+ #include <cstring>
++#include <rex/net/svr_lan.h>
+ #include <mutex>
+ 
+ #include <imgui.h>
+@@ -45,314 +46,62 @@ RexNetOverlayStatus QueryRexNetStatus() {
+ RexNetOverlayDialog::RexNetOverlayDialog(ImGuiDrawer* imgui_drawer) : ImGuiDialog(imgui_drawer) {}
+ RexNetOverlayDialog::~RexNetOverlayDialog() = default;
+ 
+-void RexNetOverlayDialog::OnDraw(ImGuiIO& /*io*/) {
+-  RexNetStatusProvider provider;
+-  RexNetOverlayActions actions;
+-  {
+-    std::lock_guard<std::mutex> lock(g_mutex);
+-    provider = g_provider;
+-    actions = g_actions;
+-  }
+-
+-  ImGui::SetNextWindowSize(ImVec2(460, 560), ImGuiCond_FirstUseEver);
+-  ImGui::SetNextWindowBgAlpha(0.85f);
+-  if (!ImGui::Begin("RexNet##rexnet", nullptr, ImGuiWindowFlags_NoCollapse)) {
+-    ImGui::End();
+-    return;
+-  }
+-
+-  RexNetOverlayStatus status = provider ? provider() : RexNetOverlayStatus{};
+-
+-  if (!status.active) {
+-    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "RexNet is not active.");
+-    ImGui::TextWrapped(
+-        "The module starts on the first XNetStartup from guest code (or when "
+-        "a title initializes networking). Identity and peers appear here once "
+-        "it is up.");
+-    ImGui::End();
+-    return;
+-  }
+-
+-  ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Active");
+-  ImGui::Separator();
+-
+-  // Local display name: seed the box once from the module state, then let
+-  // the user edit; Save applies live and re-renders the friend code.
+-  if (!name_seeded_) {
+-    std::strncpy(name_buf_, status.display_name.c_str(), sizeof(name_buf_) - 1);
+-    name_seeded_ = true;
+-  }
+-  ImGui::TextDisabled("Display name (shown to friends, max 24)");
+-  ImGui::SetNextItemWidth(-70.0f);
+-  const bool name_submit = ImGui::InputText("##displayname", name_buf_, sizeof(name_buf_),
+-                                            ImGuiInputTextFlags_EnterReturnsTrue);
+-  ImGui::SameLine();
+-  const bool can_save_name = actions.set_display_name != nullptr;
+-  if (!can_save_name) {
+-    ImGui::BeginDisabled();
+-  }
+-  if ((ImGui::Button("Save##name") || name_submit) && can_save_name) {
+-    actions.set_display_name(name_buf_);
+-  }
+-  if (!can_save_name) {
+-    ImGui::EndDisabled();
+-  }
+-
+-  if (!status.friend_code.empty()) {
+-    ImGui::Text("Friend code:");
+-    ImGui::TextWrapped("%s", status.friend_code.c_str());
+-    if (ImGui::SmallButton("Copy##code")) {
+-      ImGui::SetClipboardText(status.friend_code.c_str());
+-    }
++void RexNetOverlayDialog::OnDraw(ImGuiIO& io) {
++  static auto selection = lan::Read();
++  static char player[16]{}, host[16]{};
++  static bool initialized = false;
++  static std::string message;
++  if (!initialized) {
++    snprintf(player, sizeof(player), "%s", selection.name.c_str());
++    snprintf(host, sizeof(host), "%s", selection.host.c_str());
++    initialized = true;
++    message = lan::Validate(selection);
++  }
++  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x/2, io.DisplaySize.y/2), ImGuiCond_Appearing, ImVec2(.5f,.5f));
++  ImGui::SetNextWindowSize(ImVec2(std::min(510.f,io.DisplaySize.x-12.f),0), ImGuiCond_Always);
++  ImGui::SetNextWindowBgAlpha(.97f);
++  if (ImGui::Begin("SvR 2009  /  VPN LAN Play  [F6]", nullptr,
++                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
++    auto status = QueryRexNetStatus();
++    if (status.active)
++      ImGui::Text("Online as %s   |   %s", status.display_name.c_str(),
++                  status.session_active ? "Session active" : "Ready");
++    else ImGui::TextDisabled("Currently offline");
++    ImGui::Separator();
++    bool changed = ImGui::RadioButton("Offline", &selection.mode, 0);
+     ImGui::SameLine();
+-  } else {
+-    ImGui::Text("Peer ID:");
++    changed |= ImGui::RadioButton("Host", &selection.mode, 1);
+     ImGui::SameLine();
+-    ImGui::TextWrapped("%s", status.peer_id.c_str());
+-  }
+-  if (ImGui::SmallButton("Copy peer id##peer")) {
+-    ImGui::SetClipboardText(status.peer_id.c_str());
+-  }
+-
+-  // Your directly dialable public address(es): hand one to a peer to let them
+-  // skip discovery and connect straight to you.
+-  if (!status.public_endpoints.empty()) {
+-    ImGui::Text("Your address (share for direct connect):");
+-    for (size_t i = 0; i < status.public_endpoints.size(); ++i) {
+-      const std::string& endpoint = status.public_endpoints[i];
+-      ImGui::TextWrapped("%s", endpoint.c_str());
+-      ImGui::PushID(static_cast<int>(i));
+-      ImGui::SameLine();
+-      if (ImGui::SmallButton("Copy##endpoint")) {
+-        ImGui::SetClipboardText(endpoint.c_str());
+-      }
+-      ImGui::PopID();
+-    }
+-  } else {
+-    ImGui::TextDisabled("Your address: not yet reachable (waiting on UPnP/NAT)");
+-  }
+-
+-  if (status.session_active) {
+-    ImGui::Text("Session: active (%s)", status.session_kind.c_str());
+-  } else {
+-    ImGui::TextDisabled("Session: none");
+-  }
+-
+-  // Inbound requests/invites first: they are actionable and time-sensitive.
+-  if (!status.friend_requests.empty()) {
+-    ImGui::Separator();
+-    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),
+-                       "Friend requests (%zu):", status.friend_requests.size());
+-    for (const auto& request : status.friend_requests) {
+-      ImGui::PushID(request.peer_id.c_str());
+-      if (!request.name.empty()) {
+-        ImGui::Text("%s", request.name.c_str());
+-        if (ImGui::IsItemHovered()) {
+-          ImGui::SetTooltip("%s", request.peer_id.c_str());
++    changed |= ImGui::RadioButton("Join", &selection.mode, 2);
++    if (selection.mode) {
++      changed |= ImGui::InputText("Player name", player, sizeof(player));
++      if (ImGui::BeginCombo("Your VPN IPv4", selection.local.empty() ? "Choose address" : selection.local.c_str())) {
++        for (const auto& ip : lan::Addresses()) {
++          if (ImGui::Selectable(ip.c_str(), ip == selection.local)) {
++            selection.local = ip;
++            changed = true;
++          }
+         }
+-      } else {
+-        ImGui::TextWrapped("%s", request.peer_id.c_str());
+-      }
+-      if (!request.note.empty()) {
+-        ImGui::TextDisabled("\"%s\"", request.note.c_str());
+-      }
+-      if (ImGui::SmallButton("Accept") && actions.accept_friend_request) {
+-        actions.accept_friend_request(request.peer_id);
+-      }
+-      ImGui::SameLine();
+-      if (ImGui::SmallButton("Dismiss") && actions.dismiss_friend_request) {
+-        actions.dismiss_friend_request(request.peer_id);
++        ImGui::EndCombo();
+       }
+-      ImGui::PopID();
++      if (selection.mode == 2) changed |= ImGui::InputText("Host VPN IPv4", host, sizeof(host));
++      ImGui::TextWrapped("%s", selection.mode == 1 ?
++          "Give your VPN address to the guest. Create a Player Match with an open slot in Xbox LIVE." :
++          "Once the host creates a Player Match, search for it in Xbox LIVE.");
+     }
+-  }
+-
+-  if (!status.invites.empty()) {
++    if (changed) message.clear();
+     ImGui::Separator();
+-    ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "Invites (%zu):", status.invites.size());
+-    for (const auto& invite : status.invites) {
+-      ImGui::PushID(invite.peer_id.c_str());
+-      if (!invite.name.empty()) {
+-        ImGui::Text("%s", invite.name.c_str());
+-        ImGui::SameLine();
+-        ImGui::TextDisabled("(title %08X)", invite.title_id);
+-      } else {
+-        ImGui::TextWrapped("%s (title %08X)", invite.peer_id.c_str(), invite.title_id);
+-      }
+-      if (ImGui::SmallButton("Accept") && actions.accept_invite) {
+-        actions.accept_invite(invite.peer_id);
+-      }
+-      ImGui::SameLine();
+-      if (ImGui::SmallButton("Decline") && actions.decline_invite) {
+-        actions.decline_invite(invite.peer_id);
+-      }
+-      ImGui::PopID();
+-    }
+-  }
+-
+-  ImGui::Separator();
+-  ImGui::Text("Friends (%u):", status.friend_count);
+-  if (!status.friends.empty() &&
+-      ImGui::BeginTable("##friends", 3,
+-                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+-                        ImVec2(0, 110))) {
+-    ImGui::TableSetupColumn("Name", ImGuiTableFlags_None);
+-    ImGui::TableSetupColumn("Status");
+-    ImGui::TableSetupColumn("##actions");
+-    ImGui::TableHeadersRow();
+-    for (const auto& friend_info : status.friends) {
+-      ImGui::TableNextRow();
+-      ImGui::PushID(friend_info.peer_id.c_str());
+-      ImGui::TableNextColumn();
+-      const char* name =
+-          !friend_info.name.empty() ? friend_info.name.c_str() : friend_info.peer_id.c_str();
+-      ImGui::TextUnformatted(name);
+-      if (ImGui::IsItemHovered()) {
+-        ImGui::SetTooltip("%s", friend_info.peer_id.c_str());
+-      }
+-      ImGui::TableNextColumn();
+-      if (!friend_info.title_name.empty()) {
+-        ImGui::TextUnformatted(friend_info.title_name.c_str());
+-      } else if (friend_info.title_id) {
+-        ImGui::Text("in game %08X", friend_info.title_id);
+-      } else {
+-        ImGui::TextUnformatted(friend_info.online ? "online" : "offline");
+-      }
+-      ImGui::TableNextColumn();
+-      const bool can_invite = status.session_active && friend_info.online && actions.invite_friend;
+-      if (!can_invite) {
+-        ImGui::BeginDisabled();
+-      }
+-      if (ImGui::SmallButton("Invite") && can_invite) {
+-        actions.invite_friend(friend_info.peer_id);
+-      }
+-      if (!can_invite) {
+-        ImGui::EndDisabled();
+-      }
+-      ImGui::SameLine();
+-      if (ImGui::SmallButton("Remove") && actions.remove_friend) {
+-        actions.remove_friend(friend_info.peer_id);
+-      }
+-      ImGui::PopID();
+-    }
+-    ImGui::EndTable();
+-  }
+-
+-  ImGui::TextDisabled("Add friend (friend code or peer id)");
+-  ImGui::SetNextItemWidth(-70.0f);
+-  const bool add_submit = ImGui::InputText("##addfriend", add_friend_buf_, sizeof(add_friend_buf_),
+-                                           ImGuiInputTextFlags_EnterReturnsTrue);
+-  ImGui::SameLine();
+-  const bool can_add = actions.send_friend_request && add_friend_buf_[0] != '\0';
+-  if (!can_add) {
+-    ImGui::BeginDisabled();
+-  }
+-  if ((ImGui::Button("Add") || add_submit) && can_add) {
+-    add_friend_error_ = !actions.send_friend_request(add_friend_buf_);
+-    if (!add_friend_error_) {
+-      add_friend_buf_[0] = '\0';
++    if (ImGui::Button("Save for next start")) {
++      selection.name = player;
++      selection.host = host;
++      message = lan::Validate(selection);
++      if (message.empty()) message = lan::Save(selection) ?
++          "Saved. Close and reopen the game to apply." : "Could not write svr2009-lan.ini.";
+     }
++    ImGui::SameLine();
++    ImGui::TextDisabled("F6 to close");
++    if (!message.empty()) ImGui::TextWrapped("%s", message.c_str());
+   }
+-  if (!can_add) {
+-    ImGui::EndDisabled();
+-  }
+-  if (add_friend_error_) {
+-    ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Not a valid friend code or peer id.");
+-  }
+-
+-  ImGui::Separator();
+-  ImGui::Text("Shard (%zu):", status.shard_members.size());
+-  if (status.shard_members.empty()) {
+-    ImGui::TextDisabled("not in a shard (opt in via rexnet.toml [shard])");
+-  } else if (ImGui::BeginTable(
+-                 "##shard", 3,
+-                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+-                 ImVec2(0, 120))) {
+-    ImGui::TableSetupColumn("Name");
+-    ImGui::TableSetupColumn("State");
+-    ImGui::TableSetupColumn("Joinable");
+-    ImGui::TableHeadersRow();
+-    for (const auto& member : status.shard_members) {
+-      ImGui::TableNextRow();
+-      ImGui::TableNextColumn();
+-      if (member.is_friend) {
+-        ImGui::TextUnformatted(member.name.c_str());
+-      } else {
+-        // Dimmed: a generated name, not one they chose.
+-        ImGui::TextDisabled("%s", member.name.c_str());
+-      }
+-      ImGui::TableNextColumn();
+-      static const char* kStates[] = {"offline", "online", "in game", "joinable"};
+-      ImGui::TextUnformatted(member.state < 4 ? kStates[member.state] : "?");
+-      ImGui::TableNextColumn();
+-      ImGui::TextUnformatted(member.has_session ? "yes" : "");
+-    }
+-    ImGui::EndTable();
+-  }
+-
+-  ImGui::Separator();
+-  ImGui::Text("Peers (%zu):", status.peers.size());
+-  if (ImGui::BeginTable("##peers", 3,
+-                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+-                        ImVec2(0, 140))) {
+-    ImGui::TableSetupColumn("Virtual IP");
+-    ImGui::TableSetupColumn("Status");
+-    ImGui::TableSetupColumn("Name");
+-    ImGui::TableHeadersRow();
+-    for (const auto& peer : status.peers) {
+-      ImGui::TableNextRow();
+-      ImGui::TableNextColumn();
+-      ImGui::TextUnformatted(peer.virtual_ip.c_str());
+-      ImGui::TableNextColumn();
+-      ImGui::TextUnformatted(peer.status.c_str());
+-      ImGui::TableNextColumn();
+-      if (peer.is_friend) {
+-        ImGui::TextUnformatted(peer.name.c_str());
+-      } else {
+-        // Dimmed so a generated name is never mistaken for a real one.
+-        ImGui::TextDisabled("%s", peer.name.c_str());
+-      }
+-    }
+-    ImGui::EndTable();
+-  }
+-
+-  ImGui::Separator();
+-  // System Link LAN/WAN switch. Default (checked) keeps System Link on the real
+-  // local network; unchecking routes broadcasts over RexNet so a LAN-only title
+-  // gains internet play. Enabling WAN turns on the shard that carries it.
+-  bool lan_only = !status.syslink_over_wan;
+-  if (ImGui::Checkbox("System Link: LAN only", &lan_only)) {
+-    if (actions.set_syslink) {
+-      actions.set_syslink(/*over_wan=*/!lan_only);
+-    }
+-  }
+-  if (ImGui::IsItemHovered()) {
+-    ImGui::SetTooltip(
+-        "On (default): System Link uses the real local network.\n"
+-        "Off: broadcasts route over RexNet so LAN-only titles play over the "
+-        "internet (enables the shard that carries them).");
+-  }
+-
+-  ImGui::Separator();
+-  ImGui::TextDisabled("Direct connect (host:port, or a full multiaddr)");
+-  ImGui::SetNextItemWidth(-70.0f);
+-  const bool submit = ImGui::InputTextWithHint("##multiaddr", "203.0.113.7:47100", connect_buf_,
+-                                               sizeof(connect_buf_),
+-                                               ImGuiInputTextFlags_EnterReturnsTrue);
+-  ImGui::SameLine();
+-  const bool can_connect = actions.connect_manual && connect_buf_[0] != '\0';
+-  if (!can_connect) {
+-    ImGui::BeginDisabled();
+-  }
+-  if ((ImGui::Button("Connect") || submit) && can_connect) {
+-    actions.connect_manual(connect_buf_);
+-    connect_buf_[0] = '\0';
+-  }
+-  if (!can_connect) {
+-    ImGui::EndDisabled();
+-  }
+-
+   ImGui::End();
+ }
+-
+ }  // namespace rex::ui
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b94fe9e..7199826 100644
+index 5931c05..26d848a 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
-@@ -207,7 +207,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -57,6 +57,10 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ 
+ namespace rex {
++#if REXGLUE_ENABLE_REXNET
++// Retain the release ReXApp layout used by the native renderer.
++static std::unique_ptr<ui::RexNetOverlayDialog> lan_dialog;
++#endif
+ 
+ // --- ReXApp ---
+ 
+@@ -212,7 +216,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
      return false;
    }
@@ -2687,7 +3388,7 @@ index b94fe9e..7199826 100644
      auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
      REXLOG_ERROR("{}", msg);
      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
-@@ -262,8 +264,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -267,8 +273,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
    std::string xex_image = "game:\\default.xex";
    OnLoadXexImage(xex_image);
  
@@ -2699,7 +3400,7 @@ index b94fe9e..7199826 100644
      constexpr std::string_view kGameDevice = "game:\\";
      constexpr std::string_view kDDevice = "d:\\";
      std::string_view tail = xex_image;
-@@ -370,9 +373,9 @@ bool ReXApp::SetupPresentation() {
+@@ -375,9 +382,9 @@ bool ReXApp::SetupPresentation() {
        }
      }
      window_->SetPresenter(presenter);
@@ -2711,3 +3412,37 @@ index b94fe9e..7199826 100644
      immediate_drawer_ = OnCreateImmediateDrawer();
      if (immediate_drawer_) {
        SetupOverlays(/*presenter=*/nullptr, immediate_drawer_.get());
+@@ -428,18 +435,14 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
+       achievements_overlay_ = CreateAchievementsOverlay();
+     }
+   });
++
++
+ #if REXGLUE_ENABLE_REXNET
+-  // Only bound when the module is compiled in: a keybind that opens nothing
+-  // reads as a broken feature rather than an absent one.
+-  rex::ui::RegisterBind("bind_rexnet", "F6", "Toggle RexNet overlay", [this] {
+-    if (rexnet_overlay_) {
+-      rexnet_overlay_.reset();
+-    } else {
+-      rexnet_overlay_ = std::make_unique<ui::RexNetOverlayDialog>(imgui_drawer_.get());
+-    }
++  rex::ui::RegisterBind("bind_svr_lan", "F6", "VPN LAN Play", [this] {
++    if (lan_dialog) lan_dialog.reset();
++    else lan_dialog = std::make_unique<ui::RexNetOverlayDialog>(imgui_drawer_.get());
+   });
+ #endif
+-
+   OnCreateDialogs(imgui_drawer_.get());
+ }
+ 
+@@ -571,6 +574,9 @@ void ReXApp::OnRestored(ui::UIEvent& e) {
+ 
+ void ReXApp::OnDestroy() {
+   // Notify subclass before cleanup
++#if REXGLUE_ENABLE_REXNET
++  lan_dialog.reset();
++#endif
+   OnShutdown();
+ 
+   // Unregister overlay keybinds before destroying dialogs

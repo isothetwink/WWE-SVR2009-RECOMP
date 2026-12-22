@@ -1,3 +1,13 @@
+# SvR 2009 VPN LAN fork for Windows
+
+Start svr2009.exe and press F6. Choose Host or Join, enter your player name and select your VPN IPv4 address. A guest also enters the host address. Save and restart the game. Use Xbox LIVE and Player Match for the match itself. Offline is the default. Use UDP 30740 on a trusted VPN. Profiles are local and each PC creates its own identity.
+
+This experimental fork uses the RexNet branch of ReXGlue. The networking runtime is compiled into rexruntime.dll. The supplied Windows runtime works with the existing 4.0-series game binaries. A fresh source build requires Rust stable for x64 MSVC and the original setup steps below, including the user's own shader cache. Use the fork's runtime with matching versions on both computers. The upstream updater can replace the custom runtime.
+
+Two local game processes have identified each other with the transport, and the network test exchanged packets after discovering a session. A complete match through the Xbox LIVE menus across two PCs still needs testing.
+
+## Upstream documentation
+
 # WWE SmackDown vs. Raw 2009 — native PC, Linux & Steam Deck
 
 The Xbox 360 version of **WWE SmackDown vs. Raw 2009**, recompiled to run natively on Windows, Linux
