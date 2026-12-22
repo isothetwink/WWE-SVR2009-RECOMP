@@ -1,5 +1,13 @@
 # SvR 2009 VPN LAN fork for Windows
 
+## First-time setup
+
+- **New players** can [download the full Windows package](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.0.2/SVR2009-LAN-FULL.zip). Extract it to a new folder, run `svr2009.exe` and select your own Xbox 360 disc image. No compiler or separate builder is needed.
+- **Existing 4.0.2 players** can [download the LAN update](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.0.2/SVR2009-LAN-PC.zip). Close the game and extract it over the existing installation. Once on LAN, use F1 for future updates.
+- **Developers** can [download the LAN source with build scripts](https://github.com/isothetwink/WWE-SVR2009-RECOMP/archive/refs/heads/vpn-lan.zip). See [Building from source](#lan-build) below.
+
+## VPN play
+
 Start svr2009.exe and press F6. Choose Host or Join, enter your player name and select your VPN IPv4 address. A guest also enters the host address. Save and restart the game. Use Xbox LIVE and Player Match for the match itself. Offline is the default. Use UDP 30740 on a trusted VPN. Profiles are local and each PC creates its own identity.
 
 This experimental fork uses the RexNet branch of ReXGlue. The networking runtime is compiled into rexruntime.dll. The supplied Windows runtime works with the existing 4.0-series game binaries. A fresh source build requires Rust stable for x64 MSVC and the original setup steps below, including the user's own shader cache. Use the fork's runtime with matching versions on both computers. Use the LAN executables as well as the DLLs. The original executables still check the upstream feed.
@@ -142,8 +150,8 @@ Every release and what changed:
 
 ## Windows: install and play
 
-1. Download **`SVR2009-NATIVE.zip`** from
-   [Releases](https://github.com/nefariousjosiah/WWE-SVR2009-RECOMP/releases) (under *Assets*, not
+1. Download **`SVR2009-LAN-FULL.zip`** from
+   [LAN releases](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/tag/v4.0.2) (under *Assets*, not
    *Source code*).
 2. Extract it to a folder of its own, for example `C:\Games\SVR2009-NATIVE` (not inside
    `Program Files`).
@@ -210,7 +218,7 @@ that is no longer a modifier, so if you bind Shift, give the D-pad other keys.
 
 The Windows release runs through Proton, Steam's compatibility layer: 720p at 60 fps on the Deck.
 
-1. In **Desktop Mode**, download `SVR2009-NATIVE.zip`, extract it to a folder of its own (for example
+1. In **Desktop Mode**, download `SVR2009-LAN-FULL.zip`, extract it to a folder of its own (for example
    `/home/deck/Games/SVR2009-NATIVE`) and copy your `.iso` next to `svr2009.exe`.
 2. In Steam: *Games* > *Add a Non-Steam Game to My Library...* > *Browse...*, set the file type to
    *All files* and pick `svr2009.exe`.
@@ -452,13 +460,14 @@ Still stuck? [Open an issue](https://github.com/nefariousjosiah/WWE-SVR2009-RECO
 
 </details>
 
+<a id="lan-build"></a>
 <details>
 <summary><b>Building from source</b></summary>
 
-For developers; players use the releases. Windows, with about 30 GB free.
+For developers on Windows. Allow about 30 GB free. Install Git and Rust stable for x64 MSVC first. If you extracted the LAN source ZIP, open PowerShell in the extracted project folder and skip the first two commands.
 
 ```
-git clone https://github.com/nefariousjosiah/WWE-SVR2009-RECOMP.git
+git clone --branch vpn-lan https://github.com/isothetwink/WWE-SVR2009-RECOMP.git
 cd WWE-SVR2009-RECOMP
 powershell -ExecutionPolicy Bypass -File tools\windows\setup.ps1 -Iso "D:\path\to\your disc image.iso"
 ```
