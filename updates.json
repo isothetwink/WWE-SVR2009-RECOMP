@@ -1,14 +1,14 @@
 [
   {
-    "tag_name": "v4.0.9",
+    "tag_name": "v4.1.0",
     "draft": false,
     "prerelease": false,
-    "body": "## v4.0.9 LAN updates and CPU opponents\n\n- F1 checks the vpn-lan branch for published updates.\n- LAN hosts can add random CPU opponents in F6 after players claim their slots.\n- CPU slots now acknowledge loading. Mixed human and CPU sessions are experimental.\n- Includes the recent VPN connection, lobby, player name and session fixes.\n\n### Installation\n\nExisting LAN players can use F1 or extract SVR2009-LAN-PC.zip over the closed game. New players should extract SVR2009-LAN-FULL.zip into a fresh folder and supply their own disc image. Use the same build on every PC.\n",
+    "body": "## v4.1.0 Mixed LAN match loading fix\n\n- Fixes the loading screen hanging near the end when human and CPU slots are interleaved, such as P1 and P3 playing alongside CPU opponents.\n- Waits for each human player to finish loading before acknowledging the remaining CPU slots.\n\n### Installation\n\nUpdate every PC through F1, restart and create a fresh lobby. New players can extract SVR2009-LAN-FULL.zip into a new folder and supply their own disc image.\n",
     "assets": [
       {
         "name": "SVR2009-LAN-PC.zip",
-        "size": 45673228,
-        "browser_download_url": "https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.0.9/SVR2009-LAN-PC.zip"
+        "size": 45673256,
+        "browser_download_url": "https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.1.0/SVR2009-LAN-PC.zip"
       }
     ]
   }
