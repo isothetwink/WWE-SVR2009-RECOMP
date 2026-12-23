@@ -173,6 +173,56 @@ int main(int argc, char **argv) {
   C::write(expected.data() + 252, 1);
   host.tick(h);
   assert(h.sync == expected);
+  // Host P1 and guest P3, CPU P2 and P4. Both machines must clear
+  // the same barrier even though the guest uses network row 1.
+  h = initial;
+  C::write(h.TranslateVirtual(0x82c6a334), 0xabf7d200);
+  C::write(h.seats.data() + 8, 2);
+  p3 = C::seat(h.seats.data(), 2);
+  C::write(p3, 13);
+  C::write(p3 + 8, 1);
+  C::write(p3 + 12, 2);
+  C::write(p3 + 304, 111);
+  g = h;
+  C::write(g.seats.data() + 32, 2);
+  host.reset(session, 4, true);
+  guest.reset(session, 4, false);
+  host.tick(h);
+  host.request(1, true);
+  host.request(3, true);
+  assert(host.tick(h) == 2);
+  host.broadcast(net);
+  sync(0x0a4dffaf);
+  assert(host.snapshot().picks == guest.snapshot().picks);
+  auto mixed = [](C &side, Memory &m, unsigned local) {
+    side.start();
+    C::write(m.seats.data() + 28, 16);
+    auto *r = m.sync.data();
+    C::write(r + 1396, 4);
+    C::write(r + 244, 2);
+    for (unsigned i = 0; i < 4; ++i) {
+      C::write(r + 60 * i, i);
+      C::write(r + 60 * i + 4, i < 2 ? 2 * i : ~0u);
+    }
+    C::write(r + 248 + 4 * local, 1);
+    auto pending = m.sync;
+    side.tick(m);
+    assert(m.sync == pending);
+    C::write(r + 248 + 4 * (1 - local), 1);
+    C::write(r + 64, 0);
+    pending = m.sync;
+    side.tick(m);
+    assert(m.sync == pending);
+    C::write(r + 64, 2);
+    auto done = m.sync;
+    C::write(done.data() + 256, 1);
+    C::write(done.data() + 260, 1);
+    side.tick(m);
+    assert(m.sync == done);
+  };
+  mixed(host, h, 0);
+  mixed(guest, g, 1);
+  puts("PASS mixed P1/P3 load on both consoles and pending human guard");
   puts("PASS P2 CPU load acknowledgement and human slot guards");
   puts("PASS 100 add/reroll/remove cycles, P1 protection, guest sync, CPU "
        "flags, cleanup");

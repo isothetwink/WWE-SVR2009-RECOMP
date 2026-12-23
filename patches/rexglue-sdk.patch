@@ -378,10 +378,10 @@ index 621c295..a83589f 100644
                             uint8_t slots_total,
 diff --git a/include/rex/net/svr_cpu.h b/include/rex/net/svr_cpu.h
 new file mode 100644
-index 0000000..33f8b05
+index 0000000..3d58480
 --- /dev/null
 +++ b/include/rex/net/svr_cpu.h
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,340 @@
 +#pragma once
 +#include <algorithm>
 +#include <array>
@@ -548,6 +548,39 @@ index 0000000..33f8b05
 +  }
 +  // Called from guest input / socket polls, never the ImGui or transport thread.
 +  // Returns the changed CPU count, or -1 when discovery needs no update.
++  void acknowledgeCpus(uint8_t* table, uint8_t* sync, unsigned n) const {
++    if (read(sync + 1396) != n || read(sync + 244) != 2)
++      return;
++    auto* ack = sync + 248;
++    unsigned cpuMask = 0, humanMask = 0, missing = 0;
++    for (unsigned i = 0; i < n; ++i) {
++      auto* s = seat(table, i);
++      if (applied[i]) {
++        if (!isOurs(s, i) || read(s + 12) != i || read(s + 304) != applied[i])
++          return;
++        cpuMask |= 1u << i;
++      }
++      auto* peer = sync + 60 * i;
++      const auto slot = read(peer + 4);
++      if (read(peer) != i)
++        return;
++      if (slot == ~0u) {
++        missing |= 1u << i;
++        continue;
++      }
++      // Wait for each actual console, including the local one, before
++      // filling any absent participant. Reject partial or duplicate maps.
++      if (slot >= n || (humanMask & (1u << slot)) || read(ack + 4 * i) != 1)
++        return;
++      humanMask |= 1u << slot;
++    }
++    if (!humanMask || (cpuMask & humanMask) || (cpuMask | humanMask) != (1u << n) - 1)
++      return;
++    for (unsigned i = 0; i < n; ++i)
++      if ((missing & (1u << i)) && read(ack + 4 * i) == 0)
++        write(ack + 4 * i, 1);
++  }
++
 +  template <typename Memory>
 +  int tick(Memory& memory) {
 +    std::lock_guard guard(lock);
@@ -661,24 +694,13 @@ index 0000000..33f8b05
 +    }
 +    // sub_8254A1E0 waits in state 2 for sub_825497F8 to see a load
 +    // acknowledgement per participant. CPU seats have no sending console.
-+    // Handle only the match-load row, after the local console has checked in.
++    // The acknowledgement array is indexed by network participant, not
++    // by lobby seat. For example, humans in P1 and P3 can occupy rows 0
++    // and 1, while rows 2 and 3 have no console and no seat assignment.
 +    if (phase == 16 && count(applied) && read(table + 8) == n) {
 +      const auto address = read(ptr(0x82c6a334));
-+      const auto local = read(table + 32);
-+      if (address >= 0xa0000000u && address < 0xbffff800u && !(address & 7) && local < n) {
-+        auto* sync = ptr(address);
-+        auto* ack = sync + 248;
-+        if (read(sync + 1396) == n && read(sync + 244) == 2 && !applied[local] &&
-+            read(ack + 4 * local) == 1) {
-+          for (unsigned i = 0; i < n; ++i) {
-+            auto* s = seat(table, i);
-+            auto* peer = sync + 60 * i;
-+            if (applied[i] && isOurs(s, i) && read(s + 12) == i && read(s + 304) == applied[i] &&
-+                read(peer) == i && read(peer + 4) == ~0u && read(ack + 4 * i) == 0)
-+              write(ack + 4 * i, 1);
-+          }
-+        }
-+      }
++      if (address >= 0xa0000000u && address < 0xbffff800u && !(address & 7))
++        acknowledgeCpus(table, ptr(address), n);
 +    }
 +    // sub_8255B1C0 uses byte 8 for computer control. Match setup creates
 +    // 88-byte competitors at +364. Touch only matching reserved characters.
