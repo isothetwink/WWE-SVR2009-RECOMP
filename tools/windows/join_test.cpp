@@ -35,6 +35,14 @@ int main(int argc,char** argv){
     truncated.pop_back();
     if(MatchInfo::decode(truncated).bytes()) return 6;
     if(host)rexnet_svr_session_create(h,id,4,3,true,blob.data(),uint32_t(blob.size()));
+    const std::vector<uint8_t> qos{0,4,'H','o','s','t',0,2,0,1};
+    uint8_t stale[8]{42};
+    if(host){
+        auto updated=blob;
+        updated.insert(updated.end(),qos.begin(),qos.end());
+        rexnet_svr_session_details(h,id,updated.data(),uint32_t(updated.size()));
+        rexnet_svr_session_details(h,stale,blob.data(),uint32_t(blob.size()));
+    }
     unsigned remote=0;
     bool found=false;
     auto start=GetTickCount64();
@@ -45,8 +53,12 @@ int main(int argc,char** argv){
             printf("event %u ip %x\n",ev.kind,ev.virtual_ip);fflush(stdout);
             if(ev.kind==REXNET_EVENT_PEER_CONNECTED)remote=ev.virtual_ip;
             if(ev.kind==REXNET_EVENT_SESSION_FOUND){
-                if(ev.data_len!=368 || memcmp(id,ev.data,16) || ev.port!=4 || ev.src_port!=3) return 7;
-                auto info=MatchInfo::decode(std::vector<uint8_t>(ev.data+16,ev.data+ev.data_len));
+                if(ev.data_len!=368+qos.size() || memcmp(id,ev.data,16) || ev.port!=4 || ev.src_port!=3) return 7;
+                std::vector<uint8_t> details(ev.data+16,ev.data+ev.data_len);
+                probes.split(ev.data,details);
+                if(probes.lookup(id)!=qos || !probes.lookup(stale).empty()) return 10;
+                puts("QoS data verified, stale session ignored");
+                auto info=MatchInfo::decode(details);
                 if(info.encode()!=blob || info.bytes()!=656) return 8;
                 uint8_t entry[92]{}, payload[656]{};
                 info.write(entry,payload,0x1000);

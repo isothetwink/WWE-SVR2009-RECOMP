@@ -345,10 +345,10 @@ index b58c699..6d349ee 100644
      std::array<uint8_t, 16> session_id;
      uint8_t slots_total = 0;
 diff --git a/include/rex/net/rexnet_ffi.h b/include/rex/net/rexnet_ffi.h
-index 621c295..cf8a44f 100644
+index 621c295..a83589f 100644
 --- a/include/rex/net/rexnet_ffi.h
 +++ b/include/rex/net/rexnet_ffi.h
-@@ -459,6 +459,18 @@ void rexnet_friend_remove(struct RexNetHandle *handle, const struct RexNetPeerId
+@@ -459,6 +459,27 @@ void rexnet_friend_remove(struct RexNetHandle *handle, const struct RexNetPeerId
   * `handle` from [`rexnet_init`]; `session_id` must point to 16 bytes
   * (allocated by the shim; surfaced to the guest as XNKID+XNKEY).
   */
@@ -359,6 +359,15 @@ index 621c295..cf8a44f 100644
 +                               bool is_public,
 +                               const uint8_t *data,
 +                               uint32_t len);
++
++/**
++ * # Safety
++ * Valid engine handle, readable 8-byte session ID and len bytes of data.
++ */
++void rexnet_svr_session_details(struct RexNetHandle *handle,
++                                const uint8_t *session_id,
++                                const uint8_t *data,
++                                uint32_t len);
 +
 +/**
 + * # Safety
@@ -514,12 +523,13 @@ index 0000000..e3e4f25
 +
 diff --git a/include/rex/net/svr_match.h b/include/rex/net/svr_match.h
 new file mode 100644
-index 0000000..00b2a94
+index 0000000..65c6dd3
 --- /dev/null
 +++ b/include/rex/net/svr_match.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,133 @@
 +#pragma once
 +#include <algorithm>
++#include <array>
 +#include <cstdint>
 +#include <cstring>
 +#include <map>
@@ -615,6 +625,39 @@ index 0000000..00b2a94
 +  }
 +};
 +inline MatchSettings settings;
++
++// The host can publish XNetQosListen data after creating the session.
++// Keep the original match array format, followed by the title's opaque bytes.
++struct LobbyProbes {
++  static constexpr unsigned limit = 1024;
++  using Key = std::array<uint8_t,8>;
++  std::mutex mutex;
++  std::map<Key,std::vector<uint8_t>> entries;
++
++  void split(const uint8_t* kid, std::vector<uint8_t>& data) {
++    if (data.size() < 8) return;
++    const auto np = MatchInfo::get(data.data()), nc = MatchInfo::get(data.data()+4);
++    if (np > 26 || nc > 4) return;
++    const auto n = 8 + 12*np + 8*nc;
++    if (data.size() < n || data.size() > n+limit) return;
++    Key key;
++    std::memcpy(key.data(),kid,key.size());
++    std::vector<uint8_t> payload(data.begin()+n,data.end());
++    data.resize(n);
++    if (MatchInfo::decode(data).encode() != data) return;
++    std::lock_guard lock(mutex);
++    if (entries.size() >= 128 && !entries.count(key)) entries.erase(entries.begin());
++    entries[key] = std::move(payload);
++  }
++  std::vector<uint8_t> lookup(const uint8_t* kid) {
++    Key key;
++    std::memcpy(key.data(),kid,key.size());
++    std::lock_guard lock(mutex);
++    auto it = entries.find(key);
++    return it == entries.end() ? std::vector<uint8_t>{} : it->second;
++  }
++};
++inline LobbyProbes probes;
 +} // namespace rex::lan
 +
 diff --git a/include/rex/net/svr_standings.h b/include/rex/net/svr_standings.h
@@ -3373,19 +3416,20 @@ index f735670..9d445de 100644
  REX_EXPORT_STUB(__imp__XNetLogonGetUserPrivileges);
  REX_EXPORT_STUB(__imp__XNetLogonInitOverrideInfo);
 diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
-index 13b60f0..76ad30a 100644
+index 13b60f0..2335007 100644
 --- a/src/kernel/xam/xam_net.cpp
 +++ b/src/kernel/xam/xam_net.cpp
-@@ -14,6 +14,8 @@
+@@ -14,6 +14,9 @@
  // Disable warnings about unused parameters for kernel functions
  #pragma GCC diagnostic ignored "-Wunused-parameter"
  
 +#include <rex/net/svr_lobby.h>
++#include <rex/net/svr_match.h>
 +#include <rex/net/svr_standings.h>
  #include <atomic>
  #include <cstdio>
  #include <cstring>
-@@ -47,6 +49,7 @@
+@@ -47,6 +50,7 @@
  #include <rex/runtime.h>
  #include <rex/net/pseudonym.h>
  #include <rex/net/rexnet.h>
@@ -3393,7 +3437,7 @@ index 13b60f0..76ad30a 100644
  #endif
  
  #if REX_PLATFORM_WIN32
-@@ -85,6 +88,20 @@ namespace xam {
+@@ -85,6 +89,20 @@ namespace xam {
  using namespace rex::system;
  using namespace rex::system::xam;
  
@@ -3414,7 +3458,7 @@ index 13b60f0..76ad30a 100644
  #if !REX_PLATFORM_WIN32
  // The title branches on specific WSA error codes (the XRNM pump and the
  // download manager treat anything other than WSAEWOULDBLOCK as a dead
-@@ -272,64 +289,25 @@ void RexNetStartup() {
+@@ -272,64 +290,25 @@ void RexNetStartup() {
      auto* kernel_state = REX_KERNEL_STATE();
  
      net::RexNetOptions options;
@@ -3493,7 +3537,7 @@ index 13b60f0..76ad30a 100644
  
      auto* rexnet = net::RexNet::InitializeShared(options);
      if (!rexnet) {
-@@ -339,6 +317,8 @@ void RexNetStartup() {
+@@ -339,6 +318,8 @@ void RexNetStartup() {
        return;
      }
  
@@ -3502,7 +3546,23 @@ index 13b60f0..76ad30a 100644
      // Inbound game datagrams -> the guest UDP socket bound to that port.
      // Guest TCP (§18): route stream events onto the sockets that own them.
      rexnet->SetStreamSinks(
-@@ -410,23 +390,6 @@ void RexNetStartup() {
+@@ -389,10 +370,11 @@ void RexNetStartup() {
+     rexnet->SetDatagramSink([](uint32_t src_vip, uint16_t src_port, uint16_t dst_port,
+                                const uint8_t* data, uint32_t len) {
+       auto socket = XSocket::FindBoundUdp(dst_port);
+-      if (!socket) {
+-        return false;
+-      }
+-      return socket->QueuePacket(src_vip, src_port, data, len);
++      const bool queued = socket && socket->QueuePacket(src_vip, src_port, data, len);
++      static std::atomic<unsigned> received{0};
++      if (received.fetch_add(1)<16)
++        REXKRNL_INFO("SvR UDP incoming {} -> {} bytes={} queued={}",src_port,dst_port,len,queued);
++      return queued;
+     });
+ 
+     // Module events -> guest XNotify queue.
+@@ -410,23 +392,6 @@ void RexNetStartup() {
        REXKRNL_INFO("XNetStartup: no title XDBF; game name not advertised");
      }
  
@@ -3526,7 +3586,7 @@ index 13b60f0..76ad30a 100644
      // System Link over RexNet rides the shard subnet -- it IS the virtual LAN
      // that a title's broadcasts land on (§17.3.6). So turning on rexnet_syslink
      // implies the ambient shard, even when no rexnet.toml opted into it;
-@@ -441,17 +404,10 @@ void RexNetStartup() {
+@@ -441,17 +406,10 @@ void RexNetStartup() {
            "RexNet");
      }
  
@@ -3547,7 +3607,7 @@ index 13b60f0..76ad30a 100644
        // The profile just went from signed-in-locally to signed-in-to-LIVE.
        // Titles cache XamUserGetSigninState and only re-scan on
        // XN_SYS_SIGNINCHANGED (Fable 2 keeps NLivePresence in
-@@ -471,6 +427,10 @@ void RexNetStartup() {
+@@ -471,6 +429,10 @@ void RexNetStartup() {
  }
  #endif  // REXGLUE_ENABLE_REXNET
  
@@ -3558,7 +3618,7 @@ index 13b60f0..76ad30a 100644
  u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
    if (params) {
      assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
-@@ -590,7 +550,7 @@ u32 NetDll_WSARecvFrom_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> b
+@@ -590,7 +552,7 @@ u32 NetDll_WSARecvFrom_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> b
                               ppc_ptr_t<XSOCKADDR_IN> from_addr, mapped_u32 fromlen_ptr,
                               ppc_ptr_t<XWSAOVERLAPPED> overlapped_ptr,
                               mapped_void completion_routine_ptr) {
@@ -3567,7 +3627,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      XThread::SetLastError(0x2736);  // WSAENOTSOCK
      return -1;
-@@ -755,7 +715,7 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
+@@ -755,7 +717,7 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
                             u32 num_buffers, mapped_u32 num_bytes_sent, u32 flags,
                             ppc_ptr_t<XSOCKADDR_IN> to_ptr, u32 to_len,
                             ppc_ptr_t<XWSAOVERLAPPED> overlapped, mapped_void completion_routine) {
@@ -3576,7 +3636,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -845,7 +805,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
+@@ -845,7 +807,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
  // may refuse to send at all.
  u32 NetDll_getsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname,
                              mapped_void optval, mapped_u32 optlen) {
@@ -3585,7 +3645,7 @@ index 13b60f0..76ad30a 100644
    if (!socket || !optval || !optlen) {
      XThread::SetLastError(0x2736);  // WSAENOTSOCK
      return -1;
-@@ -888,7 +848,7 @@ u32 NetDll_XNetUnregisterInAddr_entry(u32 caller, u32 in_addr) {
+@@ -888,7 +850,7 @@ u32 NetDll_XNetUnregisterInAddr_entry(u32 caller, u32 in_addr) {
  
  u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name,
                               mapped_u32 name_len) {
@@ -3594,7 +3654,7 @@ index 13b60f0..76ad30a 100644
    if (!socket || !name) {
      XThread::SetLastError(0x2736);  // WSAENOTSOCK
      return -1;
-@@ -913,7 +873,7 @@ u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_
+@@ -913,7 +875,7 @@ u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_
  }
  
  u32 NetDll_WSAEventSelect_entry(u32 caller, u32 socket_handle, u32 event_handle, u32 event_mask) {
@@ -3603,7 +3663,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      XThread::SetLastError(0x2736);  // WSAENOTSOCK
      return -1;
-@@ -1107,10 +1067,8 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
+@@ -1107,10 +1069,8 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
        if (!IsLocalVip(rexnet, virtual_ip)) {
          rexnet->Connect(virtual_ip);
        }
@@ -3616,7 +3676,7 @@ index 13b60f0..76ad30a 100644
        return 0;
      }
      REXKRNL_WARN("XNetXnAddrToInAddr: unknown XNADDR (peer not yet registered)");
-@@ -1129,10 +1087,12 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, u32 in_addr, ppc_ptr_t<XNADDR> x
+@@ -1129,10 +1089,12 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, u32 in_addr, ppc_ptr_t<XNADDR> x
        // Report the session the guest registered; zeros would tell a title its
        // own session does not exist.
        std::lock_guard<std::mutex> lock(g_session_key_mutex);
@@ -3633,7 +3693,7 @@ index 13b60f0..76ad30a 100644
        }
      }
      // System Link discovery resolves the broadcast address before it knows any
-@@ -1260,6 +1220,9 @@ u32 NetDll_XNetRegisterKey_entry(u32 caller, mapped_void xnkid, mapped_void xnke
+@@ -1260,6 +1222,9 @@ u32 NetDll_XNetRegisterKey_entry(u32 caller, mapped_void xnkid, mapped_void xnke
  }
  
  u32 NetDll_XNetUnregisterKey_entry(u32 caller, mapped_void xnkid) {
@@ -3643,7 +3703,79 @@ index 13b60f0..76ad30a 100644
    return 0;
  }
  
-@@ -1456,11 +1419,13 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
+@@ -1361,7 +1326,18 @@ u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32
+                                u32 flags) {
+ #if REXGLUE_ENABLE_REXNET
+   if (net::RexNet::shared()) {
+-    // Success no-op: hosts call Listen on session create (design spec §11).
++    if (id && ((flags & 4) || (flags & 16))) {
++      if (data_size > lan::LobbyProbes::limit || (data_size && !data))
++        return X_STATUS_INVALID_PARAMETER;
++      auto bytes = lan::settings.snapshot();
++      if ((flags & 4) && data_size) {
++        auto* start = data.as<uint8_t*>();
++        bytes.insert(bytes.end(),start,start+data_size);
++      }
++      rexnet_svr_session_details(net::RexNet::shared()->handle(),id.as<uint8_t*>(),
++                                 bytes.data(),uint32_t(bytes.size()));
++      REXKRNL_INFO("SvR QoS listen flags={} bytes={}",uint32_t(flags),uint32_t(data_size));
++    }
+     return 0;
+   }
+ #endif
+@@ -1378,23 +1354,28 @@ u32 NetDll_XNetQosLookup_entry(u32 caller, u32 cxna, mapped_void apxna, mapped_v
+                                u32 flags, u32 event_handle, mapped_u32 pqos) {
+ #if REXGLUE_ENABLE_REXNET
+   if (net::RexNet::shared()) {
++    if (cxna > 256 || cina > 256) return X_STATUS_INVALID_PARAMETER;
+     const uint32_t count = cxna + cina;
+     if (pqos) {
+       const uint32_t size = sizeof(XNQOS) + (count > 1 ? (count - 1) * sizeof(XNQOSINFO) : 0);
+-      auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(size);
++      auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(size + cxna*lan::LobbyProbes::limit);
++      if (!qos_guest) return X_ERROR_FUNCTION_FAILED;
++      uint32_t cursor = size;
+       auto qos = REX_KERNEL_MEMORY()->TranslateVirtual<XNQOS*>(qos_guest);
+       std::memset(qos, 0, size);
+       qos->count = count;
+       qos->count_pending = 0;
+       // Targets arrive as XNADDRs first, then raw in_addrs; both carry the
+       // virtual IP we key measurements by.
+-      auto* xnaddrs = static_cast<const XNADDR*>(static_cast<void*>(apxna));
++      auto* xnaddrs = static_cast<const rex::be<uint32_t>*>(static_cast<void*>(apxna));
++      auto* kids = static_cast<const rex::be<uint32_t>*>(static_cast<void*>(apxnkid));
+       auto* inaddrs = static_cast<const rex::be<uint32_t>*>(static_cast<void*>(aina));
+       for (uint32_t i = 0; i < count; i++) {
+         uint32_t target_vip = 0;
+         if (i < cxna) {
+-          if (xnaddrs) {
+-            target_vip = ntohl(xnaddrs[i].ina.s_addr);
++          if (xnaddrs && xnaddrs[i]) {
++            auto* addr = REX_KERNEL_MEMORY()->TranslateVirtual<XNADDR*>(uint32_t(xnaddrs[i]));
++            target_vip = ntohl(addr->ina.s_addr);
+           }
+         } else if (inaddrs) {
+           target_vip = ntohl(inaddrs[i - cxna]);
+@@ -1403,6 +1384,18 @@ u32 NetDll_XNetQosLookup_entry(u32 caller, u32 cxna, mapped_void apxna, mapped_v
+ 
+         auto& info = qos->info[i];
+         info.flags = 0x01 | 0x02;  // XNET_XNQOSINFO_COMPLETE | _TARGET_CONTACTED
++        if (i < cxna && kids && kids[i]) {
++          auto* kid = REX_KERNEL_MEMORY()->TranslateVirtual(uint32_t(kids[i]));
++          auto payload = lan::probes.lookup(kid);
++          if (!payload.empty()) {
++            std::memcpy(reinterpret_cast<uint8_t*>(qos)+cursor,payload.data(),payload.size());
++            info.data_ptr = qos_guest + cursor;
++            info.data_len = uint16_t(payload.size());
++            info.flags |= 8;  // XNET_XNQOSINFO_DATA_RECEIVED
++            cursor += (uint32_t(payload.size())+3u)&~3u;
++          }
++          REXKRNL_INFO("SvR QoS lookup target={} bytes={}",i,payload.size());
++        }
+         info.probes_xmit = static_cast<uint16_t>(probe_count ? probe_count : 8);
+         info.probes_recv = info.probes_xmit;
+         // Until a probe has come back there is nothing honest to report, so
+@@ -1456,11 +1449,13 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
      return -1;
    }
  
@@ -3659,7 +3791,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1475,7 +1440,7 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
+@@ -1475,7 +1470,7 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
  }
  
  i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
@@ -3668,7 +3800,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1496,7 +1461,7 @@ i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
+@@ -1496,7 +1491,7 @@ i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
  
  u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname,
                              mapped_void optval_ptr, u32 optlen) {
@@ -3677,7 +3809,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1504,11 +1469,12 @@ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optnam
+@@ -1504,11 +1499,12 @@ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optnam
    }
  
    X_STATUS status = socket->SetOption(level, optname, optval_ptr, optlen);
@@ -3691,7 +3823,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1516,6 +1482,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
+@@ -1516,6 +1512,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
    }
  
    X_STATUS status = socket->IOControl(cmd, arg_ptr);
@@ -3699,7 +3831,7 @@ index 13b60f0..76ad30a 100644
    if (XFAILED(status)) {
      XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
      return -1;
-@@ -1526,7 +1493,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
+@@ -1526,7 +1523,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
  }
  
  u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name, u32 namelen) {
@@ -3708,15 +3840,15 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1535,6 +1502,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
+@@ -1535,6 +1532,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
  
    N_XSOCKADDR_IN native_name(name);
    X_STATUS status = socket->Bind(&native_name, namelen);
-+  REXKRNL_INFO("SvR bind handle={:08X} status={:08X}", uint32_t(socket_handle), uint32_t(status));
++  REXKRNL_INFO("SvR bind handle={:08X} port={} status={:08X}", uint32_t(socket_handle), uint16_t(native_name.sin_port), uint32_t(status));
    if (XFAILED(status)) {
      XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
      return -1;
-@@ -1544,7 +1512,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
+@@ -1544,7 +1542,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
  }
  
  u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> name, u32 namelen) {
@@ -3725,7 +3857,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1562,7 +1530,7 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
+@@ -1562,7 +1560,7 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
  }
  
  u32 NetDll_listen_entry(u32 caller, u32 socket_handle, i32 backlog) {
@@ -3734,7 +3866,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1586,7 +1554,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
+@@ -1586,7 +1584,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
      return -1;
    }
  
@@ -3743,7 +3875,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1601,7 +1569,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
+@@ -1601,7 +1599,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
      std::memcpy(addr_ptr->sa_data, native_addr.sa_data, *addrlen_ptr - 2);
      *addrlen_ptr = native_len;
  
@@ -3752,7 +3884,7 @@ index 13b60f0..76ad30a 100644
    } else {
      return -1;
    }
-@@ -1626,7 +1594,7 @@ struct host_set {
+@@ -1626,7 +1624,7 @@ struct host_set {
          break;
        }
        // Convert from Xenia -> native
@@ -3761,7 +3893,7 @@ index 13b60f0..76ad30a 100644
        assert_not_null(socket);
        this->sockets[i] = socket;
      }
-@@ -1636,7 +1604,7 @@ struct host_set {
+@@ -1636,7 +1634,7 @@ struct host_set {
      guest_set->fd_count = 0;
      for (uint32_t i = 0; i < this->count; ++i) {
        auto socket = this->sockets[i];
@@ -3770,7 +3902,7 @@ index 13b60f0..76ad30a 100644
      }
    }
  
-@@ -1760,7 +1728,7 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
+@@ -1760,7 +1758,7 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
  }
  
  u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags) {
@@ -3779,7 +3911,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1780,7 +1748,7 @@ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
+@@ -1780,7 +1778,7 @@ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
  
  u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len,
                            u32 flags, ppc_ptr_t<XSOCKADDR_IN> from_ptr, mapped_u32 fromlen_ptr) {
@@ -3788,16 +3920,19 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1795,7 +1763,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+@@ -1795,7 +1793,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
    int ret =
        socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
  
 -  if (from_ptr) {
 +  if (ret >= 0 && from_ptr) {
++    static std::atomic<unsigned> reads{0};
++    if (reads.fetch_add(1)<16)
++      REXKRNL_INFO("SvR UDP read handle={:08X} bytes={}",uint32_t(socket_handle),ret);
      from_ptr->sin_family = native_from.sin_family;
      from_ptr->sin_port = native_from.sin_port;
      from_ptr->sin_addr = native_from.sin_addr;
-@@ -1818,7 +1786,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+@@ -1818,7 +1819,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
  }
  
  u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags) {
@@ -3806,7 +3941,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1838,7 +1806,7 @@ u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
+@@ -1838,7 +1839,7 @@ u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
  
  u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags,
                          ppc_ptr_t<XSOCKADDR_IN> to_ptr, u32 to_len) {
@@ -3815,7 +3950,7 @@ index 13b60f0..76ad30a 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1875,6 +1843,7 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
+@@ -1875,6 +1876,7 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
  }  // namespace kernel
  }  // namespace rex
  
@@ -4065,19 +4200,20 @@ index 9be10c0..2cbb21a 100644
  REX_EXPORT_STUB(__imp__XamUserFlushLogonQueue);
  REX_EXPORT_STUB(__imp__XamUserGetAge);
 diff --git a/src/rexnet/core/src/engine.rs b/src/rexnet/core/src/engine.rs
-index fa7b518..15d201b 100644
+index fa7b518..a97e0fe 100644
 --- a/src/rexnet/core/src/engine.rs
 +++ b/src/rexnet/core/src/engine.rs
-@@ -459,7 +459,7 @@ pub enum Command {
+@@ -459,7 +459,8 @@ pub enum Command {
      ShardJoin { shard_id: [u8; 16] },
      /// Register the local session (id allocated by the shim). Public
      /// sessions additionally publish a DHT provider record (§10).
 -    SessionCreate { id: [u8; 16], slots_total: u8, slots_open: u8, is_public: bool },
++    SessionDetails { kid: [u8; 8], match_data: Vec<u8> },
 +    SessionCreate { id: [u8; 16], slots_total: u8, slots_open: u8, is_public: bool, match_data: Vec<u8> },
      SessionDelete,
      /// Set the local session's join token (0 = none): a query carrying it is
      /// served a private descriptor and its sender is remembered as invited.
-@@ -527,6 +527,7 @@ pub enum Event {
+@@ -527,6 +528,7 @@ pub enum Event {
      InviteFailed { peer: PeerId, message: String },
      PunchResult { peer: PeerId, ok: bool },
      SessionFound {
@@ -4085,7 +4221,7 @@ index fa7b518..15d201b 100644
          host: PeerId,
          session_id: [u8; 16],
          slots_total: u8,
-@@ -632,6 +633,8 @@ struct SessionQuery {
+@@ -632,6 +634,8 @@ struct SessionQuery {
  
  #[derive(Debug, Clone, Serialize, Deserialize)]
  struct SessionDescMsg {
@@ -4094,7 +4230,7 @@ index fa7b518..15d201b 100644
      schema: u8, // = 1
      session_id: [u8; 16],
      title_id: u32,
-@@ -641,6 +644,7 @@ struct SessionDescMsg {
+@@ -641,6 +645,7 @@ struct SessionDescMsg {
  }
  
  struct LocalSession {
@@ -4102,7 +4238,7 @@ index fa7b518..15d201b 100644
      id: [u8; 16],
      slots_total: u8,
      slots_open: u8,
-@@ -1013,13 +1017,13 @@ struct Behaviour {
+@@ -1013,13 +1018,13 @@ struct Behaviour {
      limits: connection_limits::Behaviour,
      identify: identify::Behaviour,
      kad: kad::Behaviour<MemoryStore>,
@@ -4118,7 +4254,7 @@ index fa7b518..15d201b 100644
      relay_client: relay::client::Behaviour,
      /// Circuit-v2 relay *server* (§9 torrent model): every node offers to relay
      /// for other RexNet nodes (never the public DHT's peers; see
-@@ -1116,9 +1120,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+@@ -1116,9 +1121,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
                      MemoryStore::new(local_id),
                      kad::Config::new(kad::PROTOCOL_NAME),
                  ),
@@ -4130,7 +4266,7 @@ index fa7b518..15d201b 100644
                  relay_client,
                  relay_server: relay::Behaviour::new(local_id, rexnet_relay_config(relay_gate)),
                  dcutr: dcutr::Behaviour::new(local_id),
-@@ -1193,12 +1197,10 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+@@ -1193,12 +1198,10 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
      };
      swarm.behaviour_mut().kad.set_mode(Some(kad_mode));
  
@@ -4146,7 +4282,7 @@ index fa7b518..15d201b 100644
          let addr: Multiaddr = addr.parse()?;
          if let Err(err) = swarm.listen_on(addr.clone()) {
              tracing::warn!(%addr, %err, "listen failed");
-@@ -1256,11 +1258,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
+@@ -1256,11 +1259,9 @@ pub async fn spawn(keypair: Keypair, config: EngineConfig) -> Result<EngineHandl
      // forwards inbound packets so the main loop can select! without
      // borrowing the socket.
      let game_socket =
@@ -4160,7 +4296,7 @@ index fa7b518..15d201b 100644
      let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
      let (evt_tx, evt_rx) = mpsc::unbounded_channel::<Event>();
      let evt_notify = Arc::new(Notify::new());
-@@ -1666,8 +1666,20 @@ impl Engine {
+@@ -1666,8 +1667,20 @@ impl Engine {
              tokio::time::interval_at(now + FRIEND_RETRY_INTERVAL, FRIEND_RETRY_INTERVAL);
          let mut recovery_tick =
              tokio::time::interval_at(now + PEER_RECOVERY_TICK, PEER_RECOVERY_TICK);
@@ -4181,7 +4317,7 @@ index fa7b518..15d201b 100644
                  cmd = cmd_rx.recv() => {
                      let Some(cmd) = cmd else { break };
                      if !self.handle_command(cmd) {
-@@ -2836,10 +2848,11 @@ impl Engine {
+@@ -2836,10 +2849,11 @@ impl Engine {
          if !self.tunneled_peers.insert(peer) {
              return;
          }
@@ -4197,7 +4333,7 @@ index fa7b518..15d201b 100644
          self.emit(Event::Degraded { peer });
          self.flush_pending_datagrams(peer, None);
          self.game_path_recovered(peer, "tunnel");
-@@ -3676,7 +3689,7 @@ impl Engine {
+@@ -3676,7 +3690,7 @@ impl Engine {
                  // accept needs goes with the reply (send_invite_now).
                  self.invite_send(peer, msg);
              }
@@ -4206,7 +4342,7 @@ index fa7b518..15d201b 100644
                  tracing::info!(
                      session_id = %hex16(&id), slots_total, slots_open, is_public,
                      "session created"
-@@ -3685,7 +3698,7 @@ impl Engine {
+@@ -3685,7 +3699,7 @@ impl Engine {
                  // last one is invited to this one.
                  self.invited.clear();
                  self.local_session =
@@ -4215,7 +4351,21 @@ index fa7b518..15d201b 100644
                  if is_public {
                      let key = kad::RecordKey::new(&crate::protocol::session_key(self.title_id));
                      if let Err(err) = self.swarm.behaviour_mut().kad.start_providing(key) {
-@@ -4074,6 +4087,11 @@ impl Engine {
+@@ -3693,6 +3707,13 @@ impl Engine {
+                     }
+                 }
+             }
++            Command::SessionDetails { kid, match_data } => {
++                if let Some(s) = self.local_session.as_mut() {
++                    if s.id[..8] == kid {
++                        s.match_data = match_data;
++                    }
++                }
++            }
+             Command::SessionDelete => {
+                 self.invited.clear();
+                 if let Some(session) = self.local_session.take() {
+@@ -4074,6 +4095,11 @@ impl Engine {
                      .any(|p| p.as_ref() == crate::protocol::SHARD)
                  {
                      self.remember_peer_routes(peer_id, info.listen_addrs.iter().cloned());
@@ -4227,7 +4377,7 @@ index fa7b518..15d201b 100644
                      if self.rexnet_peers.insert(peer_id) {
                          tracing::info!(%peer_id, "rexnet peer identified");
                          // Late arrivals matter: if we already hold a shard and
-@@ -4179,6 +4197,7 @@ impl Engine {
+@@ -4179,6 +4205,7 @@ impl Engine {
                          .as_ref()
                          .filter(|s| s.is_public || invited)
                          .map(|s| SessionDescMsg {
@@ -4235,7 +4385,7 @@ index fa7b518..15d201b 100644
                              schema: 1,
                              session_id: s.id,
                              title_id: self.title_id,
-@@ -4196,6 +4215,7 @@ impl Engine {
+@@ -4196,6 +4223,7 @@ impl Engine {
                              // search result / join material.
                              self.announce_peer(peer);
                              self.emit(Event::SessionFound {
@@ -4244,7 +4394,7 @@ index fa7b518..15d201b 100644
                                  session_id: desc.session_id,
                                  slots_total: desc.slots_total,
 diff --git a/src/rexnet/core/src/ffi.rs b/src/rexnet/core/src/ffi.rs
-index ca62a73..13a214d 100644
+index ca62a73..9567699 100644
 --- a/src/rexnet/core/src/ffi.rs
 +++ b/src/rexnet/core/src/ffi.rs
 @@ -485,13 +485,17 @@ fn fill_event(out: &mut RexNetEvent, event: Event) {
@@ -4267,7 +4417,7 @@ index ca62a73..13a214d 100644
          }
          Event::Datagram { virtual_ip, src_port, dst_port, data } => {
              out.kind = RexNetEventKind::Datagram as u32;
-@@ -1001,6 +1005,24 @@ pub unsafe extern "C" fn rexnet_friend_remove(
+@@ -1001,6 +1005,41 @@ pub unsafe extern "C" fn rexnet_friend_remove(
  /// `handle` from [`rexnet_init`]; `session_id` must point to 16 bytes
  /// (allocated by the shim; surfaced to the guest as XNKID+XNKEY).
  #[no_mangle]
@@ -4287,12 +4437,29 @@ index ca62a73..13a214d 100644
 +}
 +
 +/// # Safety
++/// Valid engine handle, readable 8-byte session ID and len bytes of data.
++#[no_mangle]
++pub unsafe extern "C" fn rexnet_svr_session_details(
++    handle: *mut RexNetHandle, session_id: *const u8, data: *const u8, len: u32,
++) {
++    with_handle(handle, |h| {
++        if session_id.is_null() || data.is_null() || len as usize > REXNET_EVENT_DATA_MAX - 16 {
++            return;
++        }
++        let mut kid = [0u8; 8];
++        kid.copy_from_slice(std::slice::from_raw_parts(session_id, 8));
++        let match_data = std::slice::from_raw_parts(data, len as usize).to_vec();
++        let _ = h.cmd_tx.send(Command::SessionDetails { kid, match_data });
++    });
++}
++
++/// # Safety
 +/// Valid engine handle and readable 16-byte session ID.
 +#[no_mangle]
  pub unsafe extern "C" fn rexnet_session_create(
      handle: *mut RexNetHandle,
      session_id: *const u8,
-@@ -1014,7 +1036,7 @@ pub unsafe extern "C" fn rexnet_session_create(
+@@ -1014,7 +1053,7 @@ pub unsafe extern "C" fn rexnet_session_create(
          }
          let mut id = [0u8; 16];
          id.copy_from_slice(std::slice::from_raw_parts(session_id, 16));
@@ -4302,7 +4469,7 @@ index ca62a73..13a214d 100644
  }
  
 diff --git a/src/rexnet/rexnet.cpp b/src/rexnet/rexnet.cpp
-index 6c2b234..d401137 100644
+index 6c2b234..de3a0fe 100644
 --- a/src/rexnet/rexnet.cpp
 +++ b/src/rexnet/rexnet.cpp
 @@ -8,6 +8,8 @@
@@ -4391,15 +4558,17 @@ index 6c2b234..d401137 100644
        DatagramSink sink;
        {
          std::lock_guard lock(mutex_);
-@@ -2409,6 +2427,8 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
+@@ -2409,7 +2427,10 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
        result.host = event.peer;
        if (event.data_len >= 16) {
          std::memcpy(result.session_id.data(), event.data, 16);
 +        if (event.data_len <= sizeof(event.data))
 +          result.match_data.assign(event.data+16, event.data+event.data_len);
        }
++      lan::probes.split(result.session_id.data(), result.match_data);
        result.slots_total = static_cast<uint8_t>(event.port);
        result.slots_open = static_cast<uint8_t>(event.src_port);
+       result.requires_invite = event.flag != 0;
 diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
 index 058081e..2548da1 100644
 --- a/src/system/kernel_state.cpp
@@ -4457,7 +4626,7 @@ index fe90b42..a586770 100644
    }
    if (!file_system_->RegisterDevice(std::move(device))) {
 diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
-index 51e93a3..e251973 100644
+index 51e93a3..635ad0f 100644
 --- a/src/system/xsocket.cpp
 +++ b/src/system/xsocket.cpp
 @@ -11,6 +11,7 @@
@@ -4477,10 +4646,13 @@ index 51e93a3..e251973 100644
      from->sin_family = nfrom.sin_family;
      from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
      from->sin_port = nfrom.sin_port;
-@@ -683,6 +684,18 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
+@@ -683,6 +684,21 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
    // RexNet game socket instead of the host network (design spec §11).
    if (to && type_ == Type::X_SOCK_DGRAM) {
      const uint32_t dst_ip = to->sin_addr;  // logical host-order value
++    static std::atomic<unsigned> sent{0};
++    if (sent.fetch_add(1)<16)
++      REXSYS_INFO("SvR UDP send {} -> {:08X}:{} bytes={}",bound_port_,dst_ip,uint16_t(to->sin_port),buf_len);
 +    // SvR uses the same UDP protocol for its own P1 and remote participants.
 +    // Guest ports use ephemeral host sockets, so native loopback cannot reach them.
 +    if (auto* netplay = rex::net::RexNet::shared(); netplay &&
