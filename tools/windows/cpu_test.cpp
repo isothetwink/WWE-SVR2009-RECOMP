@@ -219,10 +219,30 @@ int main(int argc, char **argv) {
     C::write(done.data() + 260, 1);
     side.tick(m);
     assert(m.sync == done);
+    // Replay the post-entrance wait and each subsequent row. The
+    // completed rows and bytes outside the four rows must stay intact.
+    C::write(r + 244 + 4 * 24, 2);
+    C::write(r + 248 + 4 * 24, 1);
+    C::write(r + 252 + 4 * 24, 1);
+    for (unsigned row = 1; row < 4; ++row) {
+      const auto off = 244 + 24 * row;
+      C::write(r + off - 24, 3);
+      C::write(r + off, 2);
+      C::write(r + off + 4 + 4 * local, 1);
+      pending = m.sync;
+      side.tick(m);
+      assert(m.sync == pending);
+      C::write(r + off + 4 + 4 * (1 - local), 1);
+      done = m.sync;
+      C::write(done.data() + off + 12, 1);
+      C::write(done.data() + off + 16, 1);
+      side.tick(m);
+      assert(m.sync == done);
+    }
   };
   mixed(host, h, 0);
   mixed(guest, g, 1);
-  puts("PASS mixed P1/P3 load on both consoles and pending human guard");
+  puts("PASS mixed P1/P3 load and entrance checks on both consoles and pending human guard");
   puts("PASS P2 CPU load acknowledgement and human slot guards");
   puts("PASS 100 add/reroll/remove cycles, P1 protection, guest sync, CPU "
        "flags, cleanup");
