@@ -1,10 +1,29 @@
 #define NOMINMAX
+#define _WINSOCK_DEPRECATED_NO_WARNINGS
+#include <winsock2.h>
+#include "rex/net/svr_lobby.h"
 #include "rex/net/svr_match.h"
 #include "rex/net/rexnet_ffi.h"
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
 int main(int argc,char** argv){
+    auto parse=[](uint32_t ip) {
+        char text[15]{};
+        if(!rex::lan::FormatGuestAddress(ip,text,sizeof(text))) return uint32_t(0);
+        return uint32_t(ntohl(inet_addr(text)));
+    };
+    char buf[16]{};
+    if(!rex::lan::FormatGuestAddress(0x0a4dffafu,buf,15) || strcmp(buf,"10.77.255.175") ||
+       !rex::lan::FormatGuestAddress(0x0a4dffa6u,buf,15) || strcmp(buf,"10.77.255.166") ||
+       !rex::lan::FormatGuestAddress(0xffffffffu,buf,16) || strcmp(buf,"255.255.255.255") ||
+       rex::lan::FormatGuestAddress(0xffffffffu,buf,15) || buf[0] ||
+       rex::lan::FormatGuestAddress(0,nullptr,0)) return 15;
+    for(unsigned i=0;i<65536;++i) {
+        uint32_t ip=0x0a4d0000u|i;
+        if(parse(ip)!=ip) return 16;
+    }
+    puts("Full virtual subnet passed address round trip");
     bool host=argc==1;
     RexNetConfig cfg{};
     cfg.data_dir=host?"host-id":"guest-id";
@@ -58,7 +77,7 @@ int main(int argc,char** argv){
         RexNetEvent ev{};
         while(rexnet_poll_event(h,&ev)){
             printf("event %u ip %x\n",ev.kind,ev.virtual_ip);fflush(stdout);
-            if(ev.kind==REXNET_EVENT_PEER_CONNECTED)remote=ev.virtual_ip;
+            if(ev.kind==REXNET_EVENT_PEER_CONNECTED)remote=parse(ev.virtual_ip);
             if(ev.kind==REXNET_EVENT_SESSION_FOUND){
                 if(ev.data_len!=16+blob.size()+qos.size() || memcmp(id,ev.data,16) || ev.port!=4 || ev.src_port!=3) return 7;
                 std::vector<uint8_t> details(ev.data+16,ev.data+ev.data_len);
@@ -83,7 +102,7 @@ int main(int argc,char** argv){
             }
             if(ev.kind==REXNET_EVENT_DATAGRAM && ev.data_len==4 && ev.port==(host?1000:1001)){
                 if(host && !memcmp(ev.data,"PING",4)){
-                    rexnet_send_datagram(h,ev.virtual_ip,1000,1001,(const uint8_t*)"PONG",4,false);
+                    rexnet_send_datagram(h,parse(ev.virtual_ip),1000,1001,(const uint8_t*)"PONG",4,false);
                     Sleep(500);puts("host replied");return 0;
                 }
                 if(!host && found && !memcmp(ev.data,"PONG",4)){puts("session + round trip passed");return 0;}
