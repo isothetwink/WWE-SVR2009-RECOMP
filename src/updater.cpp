@@ -377,10 +377,10 @@ void Updater::StartInstall() {
 void Updater::Check() {
 #if defined(_WIN32)
   std::string body, error;
-  // The recent releases (newest first): the newest published one, and its notes.
+  // Only the vpn-lan branch selects builds for this channel.
   const std::string url =
-      "https://api.github.com/repos/" + config_.repo + "/releases?per_page=30";
-  if (!HttpGet(url, true, &body, nullptr, 0, nullptr, cancel_, error)) {
+      "https://raw.githubusercontent.com/" + config_.repo + "/vpn-lan/updates.json";
+  if (!HttpGet(url, false, &body, nullptr, 0, nullptr, cancel_, error)) {
     SetStatus(State::kCheckFailed, "Couldn't check for updates (" + error + ").");
     return;
   }

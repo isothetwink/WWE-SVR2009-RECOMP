@@ -2,8 +2,8 @@
 
 ## First-time setup
 
-- **New players** can [download the full Windows package](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.0.2/SVR2009-LAN-FULL.zip). Extract it to a new folder, run `svr2009.exe` and select your own Xbox 360 disc image. No compiler or separate builder is needed.
-- **Existing 4.0.2 players** can [download the LAN update](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.0.2/SVR2009-LAN-PC.zip). Close the game and extract it over the existing installation. Once on LAN, use F1 for future updates.
+- **New players** can [download the full Windows package](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.0.9/SVR2009-LAN-FULL.zip). Extract it to a new folder, run `svr2009.exe` and select your own Xbox 360 disc image. No compiler or separate builder is needed.
+- **Existing players** can [download the LAN update](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.0.9/SVR2009-LAN-PC.zip). Close the game and extract it over the existing installation. Once on LAN, use F1 for future updates.
 - **Developers** can [download the LAN source with build scripts](https://github.com/isothetwink/WWE-SVR2009-RECOMP/archive/refs/heads/vpn-lan.zip). See [Building from source](#lan-build) below.
 
 ## VPN play
@@ -20,13 +20,13 @@ Version 4.0.8 acknowledges CPU slots during loading once the local player is rea
 
 ## LAN updates
 
-Open F1 and select Update to check [the LAN releases](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases).
+Open F1 and select Update to check [the vpn-lan update list](https://github.com/isothetwink/WWE-SVR2009-RECOMP/blob/vpn-lan/updates.json).
 Startup checks follow the existing Check for updates setting. Confirm an offered update and restart when prompted.
-A push to the branch alone does not publish an update.
+Older LAN builds use the stable GitHub releases list until they install 4.0.9.
 
 Maintainers should bump the numeric CMake project version, build both renderers on the vpn-lan branch,
 run tools/windows/package_release.ps1 and attach SVR2009-LAN-PC.zip to a stable GitHub release
-tagged vMAJOR.MINOR.PATCH on that commit. Publish only after the asset is attached.
+tagged vMAJOR.MINOR.PATCH on that commit. Publish only after the asset is attached. Update updates.json on vpn-lan with the release tag, notes, exact download URL and byte size of the PC zip. Keep the latest stable build first.
 Keep personal configurations, standings, profiles, game images and mod files out of release packages.
 
 Two local game processes have identified each other with the transport, and the network test exchanged packets after discovering a session. A complete match through the Xbox LIVE menus across two PCs still needs testing.
