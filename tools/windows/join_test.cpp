@@ -2,11 +2,21 @@
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
 #include <winsock2.h>
 #include "rex/net/svr_lobby.h"
+#include "rex/net/svr_cpu.h"
 #include "rex/net/svr_match.h"
 #include "rex/net/rexnet_ffi.h"
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+struct CpuNet {
+    RexNetHandle* handle;
+    unsigned remote;
+    struct Link { bool control_linked; unsigned virtual_ip; };
+    std::array<Link,1> SnapshotConnections(){ return {Link{true,remote}}; }
+    void SendDatagram(unsigned dest,unsigned src,unsigned port,const uint8_t* bytes,unsigned n){
+        rexnet_send_datagram(handle,dest,src,port,bytes,n,false);
+    }
+};
 int main(int argc,char** argv){
     auto parse=[](uint32_t ip) {
         char text[15]{};
@@ -70,7 +80,10 @@ int main(int argc,char** argv){
         rexnet_svr_session_details(h,stale,blob.data(),uint32_t(blob.size()));
     }
     unsigned remote=0;
-    bool found=false;
+    bool found=false, receivedCpu=false;
+    CpuSeats seats;
+    seats.reset(id,4,host);
+    if(host) { seats.target={0,0,139,103}; seats.revision=1; }
     auto start=GetTickCount64();
     for(int i=0;GetTickCount64()-start<30000;i++){
         if(!host && !found && i%20==0)rexnet_session_search(h);
@@ -100,6 +113,15 @@ int main(int argc,char** argv){
                 puts("27 properties including host name, 4 contexts, 3/4 open verified");
                 found=true;
             }
+            if(!host && ev.kind==REXNET_EVENT_DATAGRAM && ev.port==CpuSeats::port){
+                if(!receivedCpu) {
+                    seats.hostVip=remote;
+                    seats.receive(ev.virtual_ip,ev.data,ev.data_len);
+                    if(seats.target[2]!=139 || seats.target[3]!=103) return 17;
+                    puts("Host CPU picks received over game tunnel");
+                    receivedCpu=true;
+                }
+            }
             if(ev.kind==REXNET_EVENT_DATAGRAM && ev.data_len==4 && ev.port==(host?1000:1001)){
                 if(host && !memcmp(ev.data,"PING",4)){
                     rexnet_send_datagram(h,parse(ev.virtual_ip),1000,1001,(const uint8_t*)"PONG",4,false);
@@ -108,7 +130,8 @@ int main(int argc,char** argv){
                 if(!host && found && !memcmp(ev.data,"PONG",4)){puts("session + round trip passed");return 0;}
             }
         }
-        if(!host && found && remote && i%5==0)rexnet_send_datagram(h,remote,1001,1000,(const uint8_t*)"PING",4,false);
+        if(host && remote) { CpuNet net{h,remote}; seats.broadcast(net); }
+        if(!host && found && receivedCpu && remote && i%5==0)rexnet_send_datagram(h,remote,1001,1000,(const uint8_t*)"PING",4,false);
         Sleep(100);
     }
     return 3;

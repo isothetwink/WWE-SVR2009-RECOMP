@@ -376,6 +376,309 @@ index 621c295..a83589f 100644
  void rexnet_session_create(struct RexNetHandle *handle,
                             const uint8_t *session_id,
                             uint8_t slots_total,
+diff --git a/include/rex/net/svr_cpu.h b/include/rex/net/svr_cpu.h
+new file mode 100644
+index 0000000..62c4edf
+--- /dev/null
++++ b/include/rex/net/svr_cpu.h
+@@ -0,0 +1,297 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <random>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace rex::lan {
++// SvR's online lobby at 0x82c6a338 has four 3768-byte seat records.
++// The XSession membership list is for actual consoles, not CPU wrestlers.
++struct CpuSeats {
++  using Picks = std::array<uint8_t, 4>;
++  static constexpr unsigned port = 49010;
++  static constexpr uint32_t stride = 3768, seatOffset = 120, ready = 13;
++  static uint32_t read(const uint8_t* p) {
++    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
++  }
++  static void write(uint8_t* p, uint32_t v) {
++    for (int i = 3; i >= 0; --i) {
++      p[i] = uint8_t(v);
++      v >>= 8;
++    }
++  }
++  // Standard singles competitors. Roster data and names come from the
++  // installed game. Skip non-wrestlers, test characters and CAW slots.
++  static constexpr uint8_t roster[] = {102, 103, 104, 107, 110, 111, 112, 114, 117, 118, 123,
++                                       125, 128, 129, 131, 135, 137, 139, 145, 157, 158, 160,
++                                       161, 162, 165, 166, 167, 168, 175, 176, 178, 179};
++  static bool valid(uint8_t id) {
++    return std::find(std::begin(roster), std::end(roster), id) != std::end(roster);
++  }
++  static unsigned count(Picks p) {
++    return unsigned(std::count_if(p.begin(), p.end(), [](uint8_t id) { return id != 0; }));
++  }
++  struct View {
++    unsigned capacity = 0;
++    bool hosting = false, editable = false;
++    std::array<bool, 4> occupied{};
++    Picks picks{};
++    std::array<std::string, 4> names{};
++    std::string notice;
++  };
++  std::mutex lock;
++  View view;
++  std::thread::id gameThread;
++  std::array<uint8_t, 8> kid{};
++  Picks target{}, applied{}, actions{};
++  uint32_t hostVip = 0, revision = 0;
++  bool started = false;
++  std::chrono::steady_clock::time_point next{};
++  std::mt19937 rng{std::random_device{}()};
++
++  void reset(const uint8_t* info = nullptr, unsigned capacity = 0, bool hosting = false) {
++    std::lock_guard guard(lock);
++    view = {};
++    target = {};
++    applied = {};
++    actions = {};
++    started = false;
++    revision = 0;
++    next = {};
++    hostVip = 0;
++    kid = {};
++    gameThread = std::this_thread::get_id();
++    if (!info || capacity < 2 || capacity > 4)
++      return;
++    std::memcpy(kid.data(), info, 8);
++    hostVip = read(info + 8);
++    view.capacity = capacity;
++    view.hosting = hosting;
++  }
++  void start() {
++    std::lock_guard guard(lock);
++    started = true;
++    view.editable = false;
++    actions = {};
++  }
++  View snapshot() {
++    std::lock_guard guard(lock);
++    return view;
++  }
++  void request(unsigned i, bool add) {
++    std::lock_guard guard(lock);
++    if (view.hosting && view.editable && i < view.capacity && !view.occupied[i])
++      actions[i] = add ? 1 : 2;
++  }
++  unsigned open(unsigned humanOpen) {
++    std::lock_guard guard(lock);
++    return humanOpen - std::min(humanOpen, count(applied));
++  }
++  // Use the session host from XSESSION_INFO. Repeated snapshots also cover
++  // late joins. Never accept a roster from another guest or a previous lobby.
++  void receive(uint32_t from, const uint8_t* data, unsigned size) {
++    std::lock_guard guard(lock);
++    if (started || !view.capacity || view.hosting || !hostVip || from != hostVip || size != 20 ||
++        std::memcmp(data, "CPU1", 4) || std::memcmp(data + 4, kid.data(), 8) ||
++        read(data + 12) <= revision)
++      return;
++    Picks p{};
++    for (unsigned i = 0; i < 4; ++i) {
++      uint8_t id = data[16 + i];
++      if (!id)
++        continue;
++      if (i >= view.capacity || !valid(id) || std::find(p.begin(), p.end(), id) != p.end())
++        return;
++      p[i] = id;
++    }
++    if (count(p) >= view.capacity)
++      return;
++    revision = read(data + 12);
++    target = p;
++  }
++  template <typename Net>
++  void broadcast(Net& net) {
++    std::array<uint8_t, 20> packet{};
++    {
++      std::lock_guard guard(lock);
++      const auto now = std::chrono::steady_clock::now();
++      if (!view.hosting || !revision || now < next || started)
++        return;
++      next = now + std::chrono::milliseconds(350);
++      std::memcpy(packet.data(), "CPU1", 4);
++      std::memcpy(packet.data() + 4, kid.data(), 8);
++      write(packet.data() + 12, revision);
++      std::copy(target.begin(), target.end(), packet.begin() + 16);
++    }
++    for (auto& link : net.SnapshotConnections())
++      if (link.control_linked)
++        net.SendDatagram(link.virtual_ip, port, port, packet.data(), 20);
++  }
++
++  static uint8_t* seat(uint8_t* table, unsigned i) { return table + seatOffset + stride * i; }
++  static bool isOurs(uint8_t* s, unsigned i) {
++    return read(s + 8) == 0x43505500u + i && !std::memcmp(s + 16, "CPU ", 4);
++  }
++  static void clear(uint8_t* s) {
++    write(s, 0);
++    write(s + 8, ~0u);
++    write(s + 12, ~0u);
++    std::memset(s + 16, 0, 24);
++    write(s + 304, 255);
++    write(s + 308, 2);
++    write(s + 312, ~0u);
++    write(s + 316, 2);
++    std::memset(s + 320, 0, 248);
++  }
++  static void place(uint8_t* s, unsigned i, uint8_t id, const uint8_t* record) {
++    write(s + 8, 0x43505500u + i);
++    write(s + 12, i);
++    std::snprintf(reinterpret_cast<char*>(s + 16), 16, "CPU %u", i + 1);
++    write(s + 32, 1);
++    write(s + 304, id);
++    write(s + 308, record[21]);
++    write(s + 312, 0);
++    write(s + 316, 0);
++    std::memcpy(s + 320, record, 248);
++    write(s, ready);
++  }
++  // Called from guest input / socket polls, never the ImGui or transport thread.
++  // Returns the changed CPU count, or -1 when discovery needs no update.
++  template <typename Memory>
++  int tick(Memory& memory) {
++    std::lock_guard guard(lock);
++    const unsigned n = view.capacity;
++    if (!n || gameThread != std::this_thread::get_id())
++      return -1;
++    view.editable = false;
++    if (started && !count(applied))
++      return -1;
++    auto ptr = [&](uint32_t a) { return memory.TranslateVirtual(a); };
++    auto addr = read(ptr(0x82c6a338));
++    if (addr < 0xa0000000u || addr > 0xbfffc000u || (addr & 7))
++      return -1;
++    auto* table = ptr(addr);
++    if (read(table + 12) != n || read(table + 8) > n)
++      return -1;
++    const auto phase = read(table + 28);
++    if (phase > 16)
++      return -1;
++    for (unsigned i = 0; i < n; ++i)
++      if (read(seat(table, i) + 40) != 0x82027f84u)
++        return -1;
++    unsigned people = 0;
++    for (unsigned i = 0; i < n; ++i) {
++      auto* s = seat(table, i);
++      view.occupied[i] =
++          !isOurs(s, i) && (read(s) != 0 || read(s + 8) != ~0u || read(s + 12) != ~0u);
++      people += view.occupied[i];
++    }
++    const unsigned previous = count(applied);
++    // Derive occupancy from the actual game seats on an edit. A real peer
++    // can claim a seat between clicking the overlay and the next guest poll.
++    view.editable = !started && people && phase <= 10 && read(table + 32) < n &&
++                    people + previous == read(table + 8);
++    if (!view.editable)
++      actions = {};
++    auto* index = ptr(0x827cd428);
++    const auto records = read(ptr(0x82856abc));
++    if (records != 0x82856ac0)
++      return -1;
++    auto record = [&](uint8_t id) -> const uint8_t* {
++      if (!valid(id) || index[id] == 255)
++        return nullptr;
++      auto* p = ptr(records + 248u * index[id]);
++      if (p[32] || p[33] != id || !p[34] || p[34] == '0' || p[208] || p[21] > 1)
++        return nullptr;
++      return p;
++    };
++    bool changed = false;
++    if (!started && phase <= 10 && (view.hosting || revision)) {
++      for (unsigned i = 0; i < n; ++i) {
++        auto* s = seat(table, i);
++        if (view.occupied[i]) {
++          if (view.hosting && target[i]) {
++            target[i] = 0;
++            changed = true;
++          }
++          applied[i] = 0;
++          actions[i] = 0;
++          view.names[i].clear();
++          continue;
++        }
++        if (actions[i] == 2)
++          target[i] = 0;
++        if (actions[i] == 1) {
++          std::vector<uint8_t> pool;
++          for (uint8_t id : roster) {
++            if (!record(id) || std::find(target.begin(), target.end(), id) != target.end())
++              continue;
++            bool taken = false;
++            for (unsigned j = 0; j < n; ++j)
++              if (read(seat(table, j) + 304) == id)
++                taken = true;
++            if (!taken)
++              pool.push_back(id);
++          }
++          if (!pool.empty() && (target[i] || people + count(target) < n)) {
++            target[i] = pool[std::uniform_int_distribution<size_t>(0, pool.size() - 1)(rng)];
++            view.notice.clear();
++          } else
++            view.notice = "No free seat or eligible superstar.";
++        }
++        actions[i] = 0;
++        if (target[i] && (!isOurs(s, i) || read(s + 304) != target[i] || applied[i] != target[i])) {
++          auto* p = record(target[i]);
++          if (!p)
++            continue;
++          place(s, i, target[i], p);
++          const char* label = reinterpret_cast<const char*>(p + 34);
++          view.names[i].assign(label, std::find(label, label + 24, '\0'));
++          changed = true;
++        } else if (!target[i] && isOurs(s, i)) {
++          clear(s);
++          view.names[i].clear();
++          changed = true;
++        }
++        applied[i] = target[i];
++      }
++      if (changed || previous != count(applied)) {
++        if (view.hosting) {
++          ++revision;
++          next = {};
++        }
++        const unsigned existing = read(table + 8);
++        const unsigned humans = std::max(people, existing - std::min(previous, existing));
++        write(table + 8, std::min(n, humans + count(applied)));
++        write(table, 1);
++        write(table + 4, 2);
++      }
++      view.picks = applied;
++    }
++    // sub_8255B1C0 uses byte 8 for computer control. Match setup creates
++    // 88-byte competitors at +364. Touch only matching reserved characters.
++    if (count(applied) && (started || phase >= 11)) {
++      uint32_t game = read(ptr(0x82c6a360));
++      if (game >= 0xa0000000u && game < 0xbffff000u && !(game & 7)) {
++        auto* players = ptr(game + 364);
++        for (unsigned i = 0; i < n; ++i) {
++          auto* p = players + 88 * i;
++          if (applied[i] && isOurs(seat(table, i), i) && read(p + 40) == applied[i] && p[8] == 0) {
++            p[0] = 0;
++            p[8] = 1;
++          }
++        }
++      }
++    }
++    return view.hosting && previous != count(applied) ? int(count(applied)) : -1;
++  }
++};
++inline CpuSeats cpuSeats;
++}  // namespace rex::lan
 diff --git a/include/rex/net/svr_lan.h b/include/rex/net/svr_lan.h
 new file mode 100644
 index 0000000..9fa37af
@@ -2845,10 +3148,15 @@ index c7c440d..e71c83d 100644
        return;
      }
 diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
-index ae2be52..cb4258a 100644
+index ae2be52..f977cc4 100644
 --- a/src/kernel/xam/apps/xgi_app.cpp
 +++ b/src/kernel/xam/apps/xgi_app.cpp
-@@ -11,6 +11,9 @@
+@@ -1,3 +1,4 @@
++#include <rex/net/svr_cpu.h>
+ /**
+  ******************************************************************************
+  * Xenia : Xbox 360 Emulator Research Project                                 *
+@@ -11,6 +12,9 @@
   * @modified    Ryan Fisher, 2026 - RexNet netplay integration
   */
  
@@ -2858,7 +3166,7 @@ index ae2be52..cb4258a 100644
  #include <rex/kernel/xam/apps/xgi_app.h>
  #include <rex/logging.h>
  #include <rex/thread.h>
-@@ -64,9 +67,25 @@ static uint32_t MarshalSearchResults(memory::Memory* memory, uint32_t results_pt
+@@ -64,9 +68,25 @@ static uint32_t MarshalSearchResults(memory::Memory* memory, uint32_t results_pt
      return 0;
    }
    auto* rexnet = net::RexNet::shared();
@@ -2887,7 +3195,7 @@ index ae2be52..cb4258a 100644
  
    uint8_t* base = memory->TranslateVirtual(results_ptr);
    memory::store_and_swap<uint32_t>(base + 0, count);
-@@ -86,12 +105,13 @@ static uint32_t MarshalSearchResults(memory::Memory* memory, uint32_t results_pt
+@@ -86,12 +106,13 @@ static uint32_t MarshalSearchResults(memory::Memory* memory, uint32_t results_pt
      memory::store_and_swap<uint32_t>(entry + 64, 0);                  // open private
      memory::store_and_swap<uint32_t>(entry + 68, filled);             // filled public
      memory::store_and_swap<uint32_t>(entry + 72, 0);                  // filled private
@@ -2906,7 +3214,7 @@ index ae2be52..cb4258a 100644
  }
  #endif  // REXGLUE_ENABLE_REXNET
  
-@@ -173,7 +193,8 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -173,7 +194,8 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
                     context_id, context_value);
  #if REXGLUE_ENABLE_REXNET
        if (auto* rexnet = net::RexNet::shared()) {
@@ -2916,7 +3224,7 @@ index ae2be52..cb4258a 100644
          rexnet->OnGuestContext(context_id, context_value);
        }
  #endif
-@@ -188,6 +209,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -188,6 +210,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
                     user_index, property_id, value_size, value_ptr);
  #if REXGLUE_ENABLE_REXNET
        if (auto* rexnet = net::RexNet::shared(); rexnet && value_ptr && value_size) {
@@ -2924,7 +3232,7 @@ index ae2be52..cb4258a 100644
          rexnet->OnGuestProperty(property_id, memory_->TranslateVirtual(value_ptr), value_size);
        }
  #endif
-@@ -273,11 +295,16 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -273,11 +296,17 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
                rexnet->SessionCreate(is_public, static_cast<uint8_t>(std::min(slots_total, 255u)),
                                      static_cast<uint8_t>(std::min(slots_total, 255u)));
            FillSessionInfo(memory_->TranslateVirtual(session_info_ptr), session_id,
@@ -2932,6 +3240,7 @@ index ae2be52..cb4258a 100644
 +                          rexnet->local_vip(), rexnet->local_peer_id());
 +        }
 +        if(session_info_ptr) {
++          lan::cpuSeats.reset(memory_->TranslateVirtual(session_info_ptr),slots_total,is_host);
 +          lan::lobby.reset(memory_->TranslateVirtual(session_info_ptr), slots_total, is_host);
 +          standings::server.open(standings::get(memory_->TranslateVirtual(session_info_ptr),8),flags);
 +          REXKRNL_INFO("SvR standings session flags {:08X}",flags);
@@ -2943,10 +3252,11 @@ index ae2be52..cb4258a 100644
            std::random_device rd;
            uint64_t nonce = (uint64_t(rd()) << 32) | rd();
            memory::store_and_swap<uint64_t>(memory_->TranslateVirtual(nonce_ptr), nonce);
-@@ -301,27 +328,30 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -301,27 +330,31 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
  
  #if REXGLUE_ENABLE_REXNET
        if (auto* rexnet = net::RexNet::shared()) {
++        lan::cpuSeats.reset();
 +        lan::lobby.reset();
          rexnet->SessionDelete();
 +        REXKRNL_INFO("SvR lobby deleted");
@@ -2983,22 +3293,23 @@ index ae2be52..cb4258a 100644
 +          count ? memory_->TranslateVirtual(ids) : nullptr, count);
 +#if REXGLUE_ENABLE_REXNET
 +      if (auto* netplay = net::RexNet::shared(); netplay && slots.publish)
-+        netplay->SetSessionSlots(slots.open, slots.total);
++        netplay->SetSessionSlots(lan::cpuSeats.open(slots.open), slots.total);
 +#endif
 +      REXKRNL_INFO("SvR lobby {} {} count={} open={}/{}", joining ? "join" : "leave",
 +                   xuids ? "remote" : "local", count, slots.open, slots.total);
        return X_E_SUCCESS;
      }
      case 0x000B0014: {
-@@ -335,6 +365,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -335,6 +368,8 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t flags = memory::load_and_swap<uint32_t>(buffer + 4);
        uint64_t session_nonce = memory::load_and_swap<uint64_t>(buffer + 8);
  
++      lan::cpuSeats.start();
 +      standings::server.start();
        REXKRNL_DEBUG("XSessionStart({:08X}, {:08X}, {:016X})", obj_ptr, flags, session_nonce);
  
        return X_STATUS_SUCCESS;
-@@ -434,7 +465,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -434,7 +469,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t reserved2 = memory::load_and_swap<uint32_t>(buffer + 16);
        uint32_t reserved3 = memory::load_and_swap<uint32_t>(buffer + 20);
  
@@ -3007,7 +3318,7 @@ index ae2be52..cb4258a 100644
                      details_buffer_size, session_details_ptr, reserved1, reserved2, reserved3);
  
        return X_E_SUCCESS;
-@@ -487,7 +518,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -487,7 +522,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t results_buffer_size = memory::load_and_swap<uint32_t>(buffer + 20);
        uint32_t results_ptr = memory::load_and_swap<uint32_t>(buffer + 24);
  
@@ -3016,7 +3327,7 @@ index ae2be52..cb4258a 100644
                      obj_ptr, flags, session_nonce, session_duration_sec, results_buffer_size,
                      results_ptr);
  
-@@ -534,7 +565,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -534,7 +569,7 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
            results.push_back(result);
          } else if (auto acc = rexnet->accepted_invite();
                     acc && !std::memcmp(acc->session_id.data(), xnkid, 8)) {
@@ -3025,7 +3336,7 @@ index ae2be52..cb4258a 100644
            // advertise a different session id for the host, but the invite
            // carries the one the title is searching for. Resolve via the
            // recorded invite host + join material.
-@@ -615,23 +646,36 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -615,23 +650,36 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
        uint32_t results_size = memory::load_and_swap<uint32_t>(buffer + 20);
        uint32_t results_ptr = memory::load_and_swap<uint32_t>(buffer + 24);
  
@@ -3457,6 +3768,20 @@ index 1fda053..cbe2b86 100644
  }
  
  u32 XamGetCurrentTitleId_entry() {
+diff --git a/src/kernel/xam/xam_input.cpp b/src/kernel/xam/xam_input.cpp
+index 80c3634..147b1eb 100644
+--- a/src/kernel/xam/xam_input.cpp
++++ b/src/kernel/xam/xam_input.cpp
+@@ -92,7 +92,9 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
+ }
+ 
+ // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputgetstate(v=vs.85).aspx
++void SvrCpuPoll();
+ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> input_state) {
++  if (user_index==0) SvrCpuPoll();
+   // Games call this with a NULL state ptr, probably as a query.
+   static int call_count = 0;
+   if (++call_count <= 5) {
 diff --git a/src/kernel/xam/xam_misc.cpp b/src/kernel/xam/xam_misc.cpp
 index f735670..9d445de 100644
 --- a/src/kernel/xam/xam_misc.cpp
@@ -3502,10 +3827,15 @@ index c29c35a..b1f8dfa 100644
    }
  
 diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
-index 13b60f0..13c5d76 100644
+index 13b60f0..410bf20 100644
 --- a/src/kernel/xam/xam_net.cpp
 +++ b/src/kernel/xam/xam_net.cpp
-@@ -14,6 +14,9 @@
+@@ -1,3 +1,4 @@
++#include <rex/net/svr_cpu.h>
+ /**
+  ******************************************************************************
+  * Xenia : Xbox 360 Emulator Research Project                                 *
+@@ -14,6 +15,9 @@
  // Disable warnings about unused parameters for kernel functions
  #pragma GCC diagnostic ignored "-Wunused-parameter"
  
@@ -3515,7 +3845,7 @@ index 13b60f0..13c5d76 100644
  #include <atomic>
  #include <cstdio>
  #include <cstring>
-@@ -47,6 +50,7 @@
+@@ -47,6 +51,7 @@
  #include <rex/runtime.h>
  #include <rex/net/pseudonym.h>
  #include <rex/net/rexnet.h>
@@ -3523,7 +3853,7 @@ index 13b60f0..13c5d76 100644
  #endif
  
  #if REX_PLATFORM_WIN32
-@@ -85,6 +89,20 @@ namespace xam {
+@@ -85,6 +90,20 @@ namespace xam {
  using namespace rex::system;
  using namespace rex::system::xam;
  
@@ -3544,7 +3874,7 @@ index 13b60f0..13c5d76 100644
  #if !REX_PLATFORM_WIN32
  // The title branches on specific WSA error codes (the XRNM pump and the
  // download manager treat anything other than WSAEWOULDBLOCK as a dead
-@@ -272,64 +290,26 @@ void RexNetStartup() {
+@@ -272,64 +291,26 @@ void RexNetStartup() {
      auto* kernel_state = REX_KERNEL_STATE();
  
      net::RexNetOptions options;
@@ -3624,7 +3954,7 @@ index 13b60f0..13c5d76 100644
  
      auto* rexnet = net::RexNet::InitializeShared(options);
      if (!rexnet) {
-@@ -339,6 +319,8 @@ void RexNetStartup() {
+@@ -339,6 +320,8 @@ void RexNetStartup() {
        return;
      }
  
@@ -3633,7 +3963,7 @@ index 13b60f0..13c5d76 100644
      // Inbound game datagrams -> the guest UDP socket bound to that port.
      // Guest TCP (§18): route stream events onto the sockets that own them.
      rexnet->SetStreamSinks(
-@@ -389,10 +371,11 @@ void RexNetStartup() {
+@@ -389,10 +372,11 @@ void RexNetStartup() {
      rexnet->SetDatagramSink([](uint32_t src_vip, uint16_t src_port, uint16_t dst_port,
                                 const uint8_t* data, uint32_t len) {
        auto socket = XSocket::FindBoundUdp(dst_port);
@@ -3649,7 +3979,7 @@ index 13b60f0..13c5d76 100644
      });
  
      // Module events -> guest XNotify queue.
-@@ -410,23 +393,6 @@ void RexNetStartup() {
+@@ -410,23 +394,6 @@ void RexNetStartup() {
        REXKRNL_INFO("XNetStartup: no title XDBF; game name not advertised");
      }
  
@@ -3673,7 +4003,7 @@ index 13b60f0..13c5d76 100644
      // System Link over RexNet rides the shard subnet -- it IS the virtual LAN
      // that a title's broadcasts land on (§17.3.6). So turning on rexnet_syslink
      // implies the ambient shard, even when no rexnet.toml opted into it;
-@@ -441,17 +407,10 @@ void RexNetStartup() {
+@@ -441,17 +408,10 @@ void RexNetStartup() {
            "RexNet");
      }
  
@@ -3694,7 +4024,7 @@ index 13b60f0..13c5d76 100644
        // The profile just went from signed-in-locally to signed-in-to-LIVE.
        // Titles cache XamUserGetSigninState and only re-scan on
        // XN_SYS_SIGNINCHANGED (Fable 2 keeps NLivePresence in
-@@ -471,6 +430,10 @@ void RexNetStartup() {
+@@ -471,6 +431,10 @@ void RexNetStartup() {
  }
  #endif  // REXGLUE_ENABLE_REXNET
  
@@ -3705,7 +4035,7 @@ index 13b60f0..13c5d76 100644
  u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
    if (params) {
      assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
-@@ -590,7 +553,7 @@ u32 NetDll_WSARecvFrom_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> b
+@@ -590,7 +554,7 @@ u32 NetDll_WSARecvFrom_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> b
                               ppc_ptr_t<XSOCKADDR_IN> from_addr, mapped_u32 fromlen_ptr,
                               ppc_ptr_t<XWSAOVERLAPPED> overlapped_ptr,
                               mapped_void completion_routine_ptr) {
@@ -3714,7 +4044,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      XThread::SetLastError(0x2736);  // WSAENOTSOCK
      return -1;
-@@ -755,7 +718,7 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
+@@ -755,7 +719,7 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
                             u32 num_buffers, mapped_u32 num_bytes_sent, u32 flags,
                             ppc_ptr_t<XSOCKADDR_IN> to_ptr, u32 to_len,
                             ppc_ptr_t<XWSAOVERLAPPED> overlapped, mapped_void completion_routine) {
@@ -3723,7 +4053,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -845,7 +808,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
+@@ -845,7 +809,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
  // may refuse to send at all.
  u32 NetDll_getsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname,
                              mapped_void optval, mapped_u32 optlen) {
@@ -3732,7 +4062,7 @@ index 13b60f0..13c5d76 100644
    if (!socket || !optval || !optlen) {
      XThread::SetLastError(0x2736);  // WSAENOTSOCK
      return -1;
-@@ -888,7 +851,7 @@ u32 NetDll_XNetUnregisterInAddr_entry(u32 caller, u32 in_addr) {
+@@ -888,7 +852,7 @@ u32 NetDll_XNetUnregisterInAddr_entry(u32 caller, u32 in_addr) {
  
  u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name,
                               mapped_u32 name_len) {
@@ -3741,7 +4071,7 @@ index 13b60f0..13c5d76 100644
    if (!socket || !name) {
      XThread::SetLastError(0x2736);  // WSAENOTSOCK
      return -1;
-@@ -913,7 +876,7 @@ u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_
+@@ -913,7 +877,7 @@ u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_
  }
  
  u32 NetDll_WSAEventSelect_entry(u32 caller, u32 socket_handle, u32 event_handle, u32 event_mask) {
@@ -3750,7 +4080,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      XThread::SetLastError(0x2736);  // WSAENOTSOCK
      return -1;
-@@ -1074,9 +1037,16 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
+@@ -1074,9 +1038,16 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
    return 1;
  }
  
@@ -3769,7 +4099,7 @@ index 13b60f0..13c5d76 100644
  }
  
  // This converts a XNet address to an IN_ADDR. The IN_ADDR is used for
-@@ -1107,10 +1077,8 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
+@@ -1107,10 +1078,8 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
        if (!IsLocalVip(rexnet, virtual_ip)) {
          rexnet->Connect(virtual_ip);
        }
@@ -3782,7 +4112,7 @@ index 13b60f0..13c5d76 100644
        return 0;
      }
      REXKRNL_WARN("XNetXnAddrToInAddr: unknown XNADDR (peer not yet registered)");
-@@ -1129,10 +1097,12 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, u32 in_addr, ppc_ptr_t<XNADDR> x
+@@ -1129,10 +1098,12 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, u32 in_addr, ppc_ptr_t<XNADDR> x
        // Report the session the guest registered; zeros would tell a title its
        // own session does not exist.
        std::lock_guard<std::mutex> lock(g_session_key_mutex);
@@ -3799,7 +4129,7 @@ index 13b60f0..13c5d76 100644
        }
      }
      // System Link discovery resolves the broadcast address before it knows any
-@@ -1260,6 +1230,9 @@ u32 NetDll_XNetRegisterKey_entry(u32 caller, mapped_void xnkid, mapped_void xnke
+@@ -1260,6 +1231,9 @@ u32 NetDll_XNetRegisterKey_entry(u32 caller, mapped_void xnkid, mapped_void xnke
  }
  
  u32 NetDll_XNetUnregisterKey_entry(u32 caller, mapped_void xnkid) {
@@ -3809,7 +4139,7 @@ index 13b60f0..13c5d76 100644
    return 0;
  }
  
-@@ -1361,7 +1334,18 @@ u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32
+@@ -1361,7 +1335,18 @@ u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32
                                 u32 flags) {
  #if REXGLUE_ENABLE_REXNET
    if (net::RexNet::shared()) {
@@ -3829,7 +4159,7 @@ index 13b60f0..13c5d76 100644
      return 0;
    }
  #endif
-@@ -1378,23 +1362,28 @@ u32 NetDll_XNetQosLookup_entry(u32 caller, u32 cxna, mapped_void apxna, mapped_v
+@@ -1378,23 +1363,28 @@ u32 NetDll_XNetQosLookup_entry(u32 caller, u32 cxna, mapped_void apxna, mapped_v
                                 u32 flags, u32 event_handle, mapped_u32 pqos) {
  #if REXGLUE_ENABLE_REXNET
    if (net::RexNet::shared()) {
@@ -3862,7 +4192,7 @@ index 13b60f0..13c5d76 100644
            }
          } else if (inaddrs) {
            target_vip = ntohl(inaddrs[i - cxna]);
-@@ -1403,6 +1392,18 @@ u32 NetDll_XNetQosLookup_entry(u32 caller, u32 cxna, mapped_void apxna, mapped_v
+@@ -1403,6 +1393,18 @@ u32 NetDll_XNetQosLookup_entry(u32 caller, u32 cxna, mapped_void apxna, mapped_v
  
          auto& info = qos->info[i];
          info.flags = 0x01 | 0x02;  // XNET_XNQOSINFO_COMPLETE | _TARGET_CONTACTED
@@ -3881,7 +4211,7 @@ index 13b60f0..13c5d76 100644
          info.probes_xmit = static_cast<uint16_t>(probe_count ? probe_count : 8);
          info.probes_recv = info.probes_xmit;
          // Until a probe has come back there is nothing honest to report, so
-@@ -1456,11 +1457,13 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
+@@ -1456,11 +1458,13 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
      return -1;
    }
  
@@ -3897,7 +4227,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1469,13 +1472,15 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
+@@ -1469,13 +1473,15 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
  
    // TODO: Absolutely delete this object. It is no longer valid after calling
    // closesocket.
@@ -3914,7 +4244,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1496,7 +1501,7 @@ i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
+@@ -1496,7 +1502,7 @@ i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
  
  u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname,
                              mapped_void optval_ptr, u32 optlen) {
@@ -3923,7 +4253,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1504,11 +1509,12 @@ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optnam
+@@ -1504,11 +1510,12 @@ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optnam
    }
  
    X_STATUS status = socket->SetOption(level, optname, optval_ptr, optlen);
@@ -3937,7 +4267,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1516,6 +1522,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
+@@ -1516,6 +1523,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
    }
  
    X_STATUS status = socket->IOControl(cmd, arg_ptr);
@@ -3945,7 +4275,7 @@ index 13b60f0..13c5d76 100644
    if (XFAILED(status)) {
      XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
      return -1;
-@@ -1526,7 +1533,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
+@@ -1526,7 +1534,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
  }
  
  u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name, u32 namelen) {
@@ -3954,7 +4284,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1535,6 +1542,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
+@@ -1535,6 +1543,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
  
    N_XSOCKADDR_IN native_name(name);
    X_STATUS status = socket->Bind(&native_name, namelen);
@@ -3962,7 +4292,7 @@ index 13b60f0..13c5d76 100644
    if (XFAILED(status)) {
      XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
      return -1;
-@@ -1544,7 +1552,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
+@@ -1544,7 +1553,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
  }
  
  u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> name, u32 namelen) {
@@ -3971,7 +4301,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1562,7 +1570,7 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
+@@ -1562,7 +1571,7 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
  }
  
  u32 NetDll_listen_entry(u32 caller, u32 socket_handle, i32 backlog) {
@@ -3980,7 +4310,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1586,7 +1594,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
+@@ -1586,7 +1595,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
      return -1;
    }
  
@@ -3989,7 +4319,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1601,7 +1609,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
+@@ -1601,7 +1610,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
      std::memcpy(addr_ptr->sa_data, native_addr.sa_data, *addrlen_ptr - 2);
      *addrlen_ptr = native_len;
  
@@ -3998,7 +4328,7 @@ index 13b60f0..13c5d76 100644
    } else {
      return -1;
    }
-@@ -1617,8 +1625,7 @@ struct host_set {
+@@ -1617,8 +1626,7 @@ struct host_set {
    object_ref<XSocket> sockets[64];
  
    void Load(const x_fd_set* guest_set) {
@@ -4008,7 +4338,7 @@ index 13b60f0..13c5d76 100644
      for (uint32_t i = 0; i < this->count; ++i) {
        auto socket_handle = static_cast<X_HANDLE>(guest_set->fd_array[i]);
        if (socket_handle == -1) {
-@@ -1626,8 +1633,12 @@ struct host_set {
+@@ -1626,8 +1634,12 @@ struct host_set {
          break;
        }
        // Convert from Xenia -> native
@@ -4023,7 +4353,7 @@ index 13b60f0..13c5d76 100644
        this->sockets[i] = socket;
      }
    }
-@@ -1636,7 +1647,7 @@ struct host_set {
+@@ -1636,7 +1648,7 @@ struct host_set {
      guest_set->fd_count = 0;
      for (uint32_t i = 0; i < this->count; ++i) {
        auto socket = this->sockets[i];
@@ -4032,7 +4362,36 @@ index 13b60f0..13c5d76 100644
      }
    }
  
-@@ -1707,6 +1718,38 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
+@@ -1659,9 +1671,28 @@ struct host_set {
+   }
+ };
+ 
++void SvrCpuPoll() {
++#if REXGLUE_ENABLE_REXNET
++  if(auto* netplay=net::RexNet::shared()) {
++    const int count=lan::cpuSeats.tick(*REX_KERNEL_MEMORY());
++    if(count>=0) {
++      unsigned total=0,available=0;
++      {
++        std::lock_guard guard(lan::lobby.mutex);
++        total=lan::lobby.capacity;
++        available=total-std::min(total,unsigned(lan::lobby.members.size())+unsigned(count));
++      }
++      netplay->SetSessionSlots(available,total);
++      REXKRNL_INFO("SvR CPU opponents={} open={}/{}",count,available,total);
++    }
++  }
++#endif
++}
++
+ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
+                         ppc_ptr_t<x_fd_set> writefds, ppc_ptr_t<x_fd_set> exceptfds,
+                         mapped_void timeout_ptr) {
++  SvrCpuPoll();
+   host_set host_readfds = {};
+   fd_set native_readfds = {};
+   bool has_queued = false;
+@@ -1707,6 +1738,38 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
                                               reinterpret_cast<int32_t*>(&timeout.tv_usec));
      timeout_in = &timeout;
    }
@@ -4071,7 +4430,7 @@ index 13b60f0..13c5d76 100644
    if (has_queued) {
      // Poll only; queued RexNet packets already satisfy the wait.
      timeout = {0, 0};
-@@ -1760,7 +1803,7 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
+@@ -1760,7 +1823,7 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
  }
  
  u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags) {
@@ -4080,7 +4439,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1780,7 +1823,7 @@ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
+@@ -1780,7 +1843,7 @@ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
  
  u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len,
                            u32 flags, ppc_ptr_t<XSOCKADDR_IN> from_ptr, mapped_u32 fromlen_ptr) {
@@ -4089,7 +4448,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1795,7 +1838,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+@@ -1795,7 +1858,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
    int ret =
        socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
  
@@ -4101,7 +4460,7 @@ index 13b60f0..13c5d76 100644
      from_ptr->sin_family = native_from.sin_family;
      from_ptr->sin_port = native_from.sin_port;
      from_ptr->sin_addr = native_from.sin_addr;
-@@ -1818,7 +1864,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+@@ -1818,7 +1884,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
  }
  
  u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags) {
@@ -4110,7 +4469,7 @@ index 13b60f0..13c5d76 100644
    if (!socket) {
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
-@@ -1838,8 +1884,9 @@ u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
+@@ -1838,8 +1904,9 @@ u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
  
  u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags,
                          ppc_ptr_t<XSOCKADDR_IN> to_ptr, u32 to_len) {
@@ -4121,7 +4480,7 @@ index 13b60f0..13c5d76 100644
      // WSAENOTSOCK
      XThread::SetLastError(0x2736);
      return -1;
-@@ -1875,6 +1922,7 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
+@@ -1875,6 +1942,7 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
  }  // namespace kernel
  }  // namespace rex
  
@@ -4640,10 +4999,15 @@ index ca62a73..9567699 100644
  }
  
 diff --git a/src/rexnet/rexnet.cpp b/src/rexnet/rexnet.cpp
-index 6c2b234..8a032a5 100644
+index 6c2b234..9227043 100644
 --- a/src/rexnet/rexnet.cpp
 +++ b/src/rexnet/rexnet.cpp
-@@ -8,6 +8,8 @@
+@@ -1,3 +1,4 @@
++#include <rex/net/svr_cpu.h>
+ /**
+  * @file        rexnet.cpp
+  * @brief       RexNet module lifecycle and per-frame event pump.
+@@ -8,6 +9,8 @@
   * @license     BSD 3-Clause License
   *              See LICENSE file in the project root for full license text.
   */
@@ -4652,7 +5016,7 @@ index 6c2b234..8a032a5 100644
  #include "rex/net/rexnet.h"
  
  #include <algorithm>
-@@ -29,7 +31,7 @@
+@@ -29,7 +32,7 @@
  REXCVAR_DEFINE_BOOL(rexnet, true, "RexNet", "Enable the RexNet netplay module (when built in)");
  REXCVAR_DEFINE_STRING(rexnet_display_name, "", "RexNet",
                        "Self-asserted display name shown to friends (max 32 bytes)");
@@ -4661,7 +5025,7 @@ index 6c2b234..8a032a5 100644
                        "DHT bootstrap: 'amino' (public IPFS set), 'none', or "
                        "comma-separated multiaddrs");
  REXCVAR_DEFINE_BOOL(rexnet_syslink, false, "RexNet",
-@@ -421,6 +423,7 @@ void RexNet::RaiseNotice(Notice notice) {
+@@ -421,6 +424,7 @@ void RexNet::RaiseNotice(Notice notice) {
  }
  
  bool RexNet::Connect(uint32_t virtual_ip) {
@@ -4669,7 +5033,7 @@ index 6c2b234..8a032a5 100644
    RexNetPeerId peer;
    {
      std::lock_guard lock(mutex_);
-@@ -429,13 +432,16 @@ bool RexNet::Connect(uint32_t virtual_ip) {
+@@ -429,13 +433,16 @@ bool RexNet::Connect(uint32_t virtual_ip) {
        return false;
      }
      peer = *found;
@@ -4687,7 +5051,7 @@ index 6c2b234..8a032a5 100644
    // If the control connection already exists no PeerConnected event will
    // fire, so kick the punch here as well (idempotent in core).
    rexnet_punch_peer(handle_, &peer);
-@@ -467,6 +473,8 @@ std::array<uint8_t, 16> RexNet::SessionCreate(bool is_public, uint8_t slots_tota
+@@ -467,6 +474,8 @@ std::array<uint8_t, 16> RexNet::SessionCreate(bool is_public, uint8_t slots_tota
        uint32_t word = rd();
        std::memcpy(id.data() + i, &word, 4);
      }
@@ -4696,7 +5060,7 @@ index 6c2b234..8a032a5 100644
      // The join token: what proves a joiner holds material the host handed
      // out. Seeded from the device, never 0 (0 = no token).
      std::mt19937_64 rng(rd());
-@@ -490,7 +498,11 @@ std::array<uint8_t, 16> RexNet::SessionCreate(bool is_public, uint8_t slots_tota
+@@ -490,7 +499,11 @@ std::array<uint8_t, 16> RexNet::SessionCreate(bool is_public, uint8_t slots_tota
      rich_kvs_[kRichKeySessionId] = std::move(rich);
      PushRichLocked();
    }
@@ -4709,18 +5073,23 @@ index 6c2b234..8a032a5 100644
    if (rexnet_session_set_join_token(handle_, token) != 0) {
      REXNET_WARN("session: the core refused the join token; joins by material will not resolve");
    }
-@@ -1972,6 +1984,7 @@ void RexNet::Pump() {
+@@ -1972,6 +1985,8 @@ void RexNet::Pump() {
    }
    const auto now = std::chrono::steady_clock::now();
    Housekeep(now);
++  lan::cpuSeats.broadcast(*this);
 +  standings::server.tick(*this);
    // Discord's IPC is not delivery work: at most 4 Hz, never per event wake.
    if (now - discord_last_pump_ >= kDiscordPumpInterval) {
      discord_last_pump_ = now;
-@@ -2064,6 +2077,11 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
+@@ -2064,6 +2079,15 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
        break;
      }
      case REXNET_EVENT_DATAGRAM: {
++      if(event.port==lan::CpuSeats::port && event.src_port==lan::CpuSeats::port) {
++        lan::cpuSeats.receive(event.virtual_ip,event.data,event.data_len);
++        break;
++      }
 +      if(event.port==standings::port && event.src_port==standings::port && event.data_len<=512) {
 +        if(auto peer=PeerFromVip(event.virtual_ip))
 +          standings::server.receive(XuidFromPeer(*peer), std::string(reinterpret_cast<const char*>(event.data),event.data_len));
@@ -4729,7 +5098,7 @@ index 6c2b234..8a032a5 100644
        DatagramSink sink;
        {
          std::lock_guard lock(mutex_);
-@@ -2409,7 +2427,10 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
+@@ -2409,7 +2433,10 @@ void RexNet::HandleEvent(const RexNetEvent& event) {
        result.host = event.peer;
        if (event.data_len >= 16) {
          std::memcpy(result.session_id.data(), event.data, 16);
@@ -5042,10 +5411,15 @@ index 1a3c977..41ab35d 100644
    SetWindowTextInputActive(false);
    if (!dialogs_.empty()) {
 diff --git a/src/ui/overlay/rexnet_overlay.cpp b/src/ui/overlay/rexnet_overlay.cpp
-index 7b7943a..45f5e5a 100644
+index 7b7943a..20b8091 100644
 --- a/src/ui/overlay/rexnet_overlay.cpp
 +++ b/src/ui/overlay/rexnet_overlay.cpp
-@@ -8,9 +8,11 @@
+@@ -1,3 +1,4 @@
++#include <rex/net/svr_cpu.h>
+ /**
+  * @file        ui/overlay/rexnet_overlay.cpp
+  * @brief       RexNet overlay implementation. See rexnet_overlay.h.
+@@ -8,9 +9,11 @@
   * @license     BSD 3-Clause License
   *              See LICENSE file in the project root for full license text.
   */
@@ -5057,7 +5431,7 @@ index 7b7943a..45f5e5a 100644
  #include <mutex>
  
  #include <imgui.h>
-@@ -45,314 +47,110 @@ RexNetOverlayStatus QueryRexNetStatus() {
+@@ -45,314 +48,142 @@ RexNetOverlayStatus QueryRexNetStatus() {
  RexNetOverlayDialog::RexNetOverlayDialog(ImGuiDrawer* imgui_drawer) : ImGuiDialog(imgui_drawer) {}
  RexNetOverlayDialog::~RexNetOverlayDialog() = default;
  
@@ -5119,7 +5493,6 @@ index 7b7943a..45f5e5a 100644
 -    ImGui::TextWrapped("%s", status.friend_code.c_str());
 -    if (ImGui::SmallButton("Copy##code")) {
 -      ImGui::SetClipboardText(status.friend_code.c_str());
--    }
 +void RexNetOverlayDialog::OnDraw(ImGuiIO& io) {
 +  static auto selection = lan::Read();
 +  static char player[16]{}, host[16]{};
@@ -5144,6 +5517,38 @@ index 7b7943a..45f5e5a 100644
 +    else
 +      ImGui::TextDisabled("Currently offline");
 +    ImGui::Separator();
++    const auto seats=lan::cpuSeats.snapshot();
++    if(seats.capacity && seats.hosting) {
++      ImGui::TextUnformatted("CPU opponents");
++      if (!seats.editable)
++        ImGui::TextDisabled("Claim a player slot first. Locked during play.");
++      else
++        ImGui::TextWrapped("Add a random superstar to an empty slot. Filling the last slot may start the match.");
++      for(unsigned i=0;i<seats.capacity;++i) {
++        ImGui::PushID(int(i));
++        ImGui::AlignTextToFramePadding();
++        ImGui::Text("P%u",i+1);
++        ImGui::SameLine(46);
++        if(seats.occupied[i]) {
++          ImGui::TextDisabled("Player");
++        } else {
++          ImGui::BeginDisabled(!seats.editable);
++          if(seats.picks[i]) {
++            ImGui::Text("%s",seats.names[i].c_str());
++            ImGui::SameLine(245);
++            if(ImGui::SmallButton("Reroll")) lan::cpuSeats.request(i,true);
++            ImGui::SameLine();
++            if(ImGui::SmallButton("Remove")) lan::cpuSeats.request(i,false);
++          } else if(ImGui::SmallButton("+ Random CPU")) {
++            lan::cpuSeats.request(i,true);
++          }
++          ImGui::EndDisabled();
++        }
++        ImGui::PopID();
++      }
++      if(!seats.notice.empty()) ImGui::TextWrapped("%s",seats.notice.c_str());
++      ImGui::Separator();
+     }
 +    bool changed = ImGui::RadioButton("Offline", &selection.mode, 0);
      ImGui::SameLine();
 -  } else {
@@ -5255,12 +5660,12 @@ index 7b7943a..45f5e5a 100644
 -      }
 -      if (ImGui::SmallButton("Accept") && actions.accept_friend_request) {
 -        actions.accept_friend_request(request.peer_id);
--      }
++        ImGui::EndTable();
+       }
 -      ImGui::SameLine();
 -      if (ImGui::SmallButton("Dismiss") && actions.dismiss_friend_request) {
 -        actions.dismiss_friend_request(request.peer_id);
-+        ImGui::EndTable();
-       }
+-      }
 -      ImGui::PopID();
      }
 -  }
@@ -5351,19 +5756,8 @@ index 7b7943a..45f5e5a 100644
 -    add_friend_error_ = !actions.send_friend_request(add_friend_buf_);
 -    if (!add_friend_error_) {
 -      add_friend_buf_[0] = '\0';
-+    if (ImGui::Button("Save for next start")) {
-+      selection.name = player;
-+      selection.host = host;
-+      message = lan::Validate(selection);
-+      if (message.empty())
-+        message = lan::Save(selection) ? "Saved. Close and reopen the game to apply."
-+                                       : "Could not write svr2009-lan.ini.";
-     }
-+    ImGui::SameLine();
-+    ImGui::TextDisabled("F6 to close");
-+    if (!message.empty())
-+      ImGui::TextWrapped("%s", message.c_str());
-   }
+-    }
+-  }
 -  if (!can_add) {
 -    ImGui::EndDisabled();
 -  }
@@ -5435,8 +5829,19 @@ index 7b7943a..45f5e5a 100644
 -  if (ImGui::Checkbox("System Link: LAN only", &lan_only)) {
 -    if (actions.set_syslink) {
 -      actions.set_syslink(/*over_wan=*/!lan_only);
--    }
--  }
++    if (ImGui::Button("Save for next start")) {
++      selection.name = player;
++      selection.host = host;
++      message = lan::Validate(selection);
++      if (message.empty())
++        message = lan::Save(selection) ? "Saved. Close and reopen the game to apply."
++                                       : "Could not write svr2009-lan.ini.";
+     }
++    ImGui::SameLine();
++    ImGui::TextDisabled("F6 to close");
++    if (!message.empty())
++      ImGui::TextWrapped("%s", message.c_str());
+   }
 -  if (ImGui::IsItemHovered()) {
 -    ImGui::SetTooltip(
 -        "On (default): System Link uses the real local network.\n"

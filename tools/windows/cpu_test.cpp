@@ -1,0 +1,152 @@
+// Build with cl /EHsc /std:c++20 /I<SDK>/include cpu_test.cpp
+#include <cassert>
+#include <fstream>
+#include <rex/net/svr_cpu.h>
+using rex::lan::CpuSeats;
+using C = CpuSeats;
+struct Memory {
+  std::vector<uint8_t> globals = std::vector<uint8_t>(0x560000);
+  std::array<uint8_t, 16000> seats{};
+  std::array<uint8_t, 1024> match{};
+  uint8_t *TranslateVirtual(uint32_t a) {
+    if (a == 0xabf78520)
+      return seats.data();
+    if (a == 0xb03050c0 + 364)
+      return match.data();
+    assert(a >= 0x827a0000 && a < 0x82d00000);
+    return globals.data() + a - 0x827a0000;
+  }
+  void load(int argc, char **argv) {
+    if (argc == 3) {
+      std::ifstream g(argv[1], std::ios::binary), l(argv[2], std::ios::binary);
+      assert(g.read((char *)globals.data(), globals.size()));
+      l.seekg(0x108520);
+      assert(l.read((char *)seats.data(), seats.size()));
+      return;
+    }
+    C::write(TranslateVirtual(0x82c6a338), 0xabf78520);
+    C::write(TranslateVirtual(0x82c6a360), 0xb03050c0);
+    C::write(TranslateVirtual(0x82856abc), 0x82856ac0);
+    for (uint8_t id : C::roster) {
+      TranslateVirtual(0x827cd428)[id] = id - 70;
+      auto *p = TranslateVirtual(0x82856ac0 + 248 * (id - 70));
+      p[33] = id;
+      p[34] = 'W';
+    }
+    auto *table = seats.data();
+    C::write(table + 8, 1);
+    C::write(table + 12, 4);
+    C::write(table + 28, 10);
+    for (unsigned i = 0; i < 4; ++i) {
+      auto *s = C::seat(table, i);
+      C::clear(s);
+      C::write(s + 40, 0x82027f84);
+    }
+    auto *p1 = C::seat(table, 0);
+    C::write(p1, 10);
+    C::write(p1 + 8, 0);
+    C::write(p1 + 12, 0);
+    C::write(p1 + 304, 102);
+  }
+};
+struct Link {
+  bool control_linked = true;
+  uint32_t virtual_ip = 42;
+};
+struct Net {
+  std::array<Link, 1> SnapshotConnections() { return {}; }
+  std::array<uint8_t, 20> data{};
+  void SendDatagram(uint32_t, unsigned, unsigned, const uint8_t *bytes,
+                    unsigned n) {
+    assert(n == 20);
+    std::memcpy(data.data(), bytes, n);
+  }
+};
+int main(int argc, char **argv) {
+  Memory initial;
+  initial.load(argc, argv);
+  Memory h = initial, g = initial;
+  uint8_t session[60]{1, 2, 3, 4, 5, 6, 7, 8, 10, 77, 255, 175};
+  C host, guest;
+  host.reset(session, 4, true);
+  guest.reset(session, 4, false);
+  host.tick(h);
+  guest.tick(g);
+  assert(host.snapshot().editable && host.snapshot().occupied[0]);
+  host.request(0, true);
+  guest.request(1, true);
+  assert(host.tick(h) == -1 && guest.tick(g) == -1);
+  assert(h.seats == initial.seats && g.seats == initial.seats);
+  for (int k = 0; k < 100; ++k) {
+    host.request(2, true);
+    assert(host.tick(h) == 1);
+    auto first = host.snapshot().picks[2];
+    assert(first != 102 && C::valid(first) && host.open(3) == 2);
+    host.request(2, true);
+    host.tick(h);
+    assert(host.snapshot().picks[2] != first);
+    host.request(2, false);
+    assert(host.tick(h) == 0 && C::read(h.seats.data() + 8) == 1);
+    assert(C::read(C::seat(h.seats.data(), 2)) == 0);
+  }
+  host.request(1, true);
+  host.request(2, true);
+  host.request(3, true);
+  assert(host.tick(h) == 3 && host.open(3) == 0);
+  Net net;
+  host.broadcast(net);
+  auto sync = [&](uint32_t ip) {
+    guest.receive(ip, net.data.data(), 20);
+    guest.tick(g);
+  };
+  sync(42);
+  assert(!C::count(guest.snapshot().picks));
+  net.data[4] ^= 1;
+  sync(0x0a4dffaf);
+  assert(!C::count(guest.snapshot().picks));
+  net.data[4] ^= 1;
+  sync(0x0a4dffaf);
+  assert(h.seats == g.seats && C::read(h.seats.data() + 8) == 4);
+  assert(!memcmp(C::seat(h.seats.data(), 0), C::seat(initial.seats.data(), 0),
+                 C::stride));
+  auto v = host.snapshot();
+  for (unsigned i = 1; i < 4; ++i) {
+    auto *s = C::seat(h.seats.data(), i);
+    assert(C::read(s) == 13 && C::read(s + 304) == v.picks[i] &&
+           s[353] == v.picks[i]);
+    for (unsigned j = 1; j < i; ++j)
+      assert(v.picks[i] != v.picks[j]);
+    C::write(h.match.data() + 88 * i + 40, v.picks[i]);
+    printf("P%u CPU %s\n", i + 1, v.names[i].c_str());
+  }
+  host.start();
+  host.tick(h);
+  assert(!host.snapshot().editable && h.match[8] == 0);
+  for (unsigned i = 1; i < 4; ++i)
+    assert(h.match[88 * i + 8] == 1);
+  host.reset();
+  assert(!host.snapshot().capacity);
+  h = initial;
+  host.reset(session, 4, true);
+  host.tick(h);
+  host.request(2, true);
+  auto *p3 = C::seat(h.seats.data(), 2);
+  C::write(p3, 5);
+  C::write(p3 + 8, 1);
+  C::write(p3 + 12, 2);
+  C::write(h.seats.data() + 8, 2);
+  host.tick(h);
+  assert(host.snapshot().occupied[2] && !host.snapshot().picks[2]);
+  host.request(3, true);
+  assert(host.tick(h) == 1 && host.open(2) == 1);
+  assert(C::read(p3 + 8) == 1 && C::read(p3) == 5);
+  h = initial;
+  C::write(h.seats.data() + 12, 2);
+  host.reset(session, 2, true);
+  host.tick(h);
+  host.request(1, true);
+  assert(host.tick(h) == 1 && host.open(1) == 0);
+  assert(C::read(h.seats.data() + 8) == 2);
+  puts("PASS 100 add/reroll/remove cycles, P1 protection, guest sync, CPU "
+       "flags, cleanup");
+}
