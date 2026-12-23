@@ -8,7 +8,9 @@ struct Memory {
   std::vector<uint8_t> globals = std::vector<uint8_t>(0x560000);
   std::array<uint8_t, 16000> seats{};
   std::array<uint8_t, 1024> match{};
+  std::array<uint8_t, 2048> sync{};
   uint8_t *TranslateVirtual(uint32_t a) {
+    if (a == 0xabf7d200) return sync.data();
     if (a == 0xabf78520)
       return seats.data();
     if (a == 0xb03050c0 + 364)
@@ -147,6 +149,31 @@ int main(int argc, char **argv) {
   host.request(1, true);
   assert(host.tick(h) == 1 && host.open(1) == 0);
   assert(C::read(h.seats.data() + 8) == 2);
+  host.start();
+  C::write(h.TranslateVirtual(0x82c6a334), 0xabf7d200);
+  C::write(h.seats.data() + 28, 16);
+  C::write(h.seats.data() + 32, 0);
+  auto *row = h.sync.data();
+  C::write(row + 1396, 2);
+  C::write(row + 60, 1);
+  C::write(row + 64, ~0u);
+  C::write(row + 244, 2);
+  host.tick(h);
+  assert(C::read(row + 252) == 0);
+  C::write(row + 248, 1);
+  C::write(row + 64, 1); // A real peer now owns this entry.
+  host.tick(h);
+  assert(C::read(row + 252) == 0);
+  C::write(row + 64, ~0u);
+  C::write(row + 244, 1);
+  host.tick(h);
+  assert(C::read(row + 252) == 0);
+  C::write(row + 244, 2);
+  auto expected = h.sync;
+  C::write(expected.data() + 252, 1);
+  host.tick(h);
+  assert(h.sync == expected);
+  puts("PASS P2 CPU load acknowledgement and human slot guards");
   puts("PASS 100 add/reroll/remove cycles, P1 protection, guest sync, CPU "
        "flags, cleanup");
 }

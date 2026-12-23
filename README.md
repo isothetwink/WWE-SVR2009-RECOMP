@@ -12,11 +12,11 @@ Start svr2009.exe and press F6. Choose Host or Join, enter your player name and 
 
 This experimental fork uses the RexNet branch of ReXGlue. The networking runtime is compiled into rexruntime.dll. The supplied Windows runtime works with the existing 4.0-series game binaries. A fresh source build requires Rust stable for x64 MSVC and the original setup steps below, including the user's own shader cache. Use the fork's runtime with matching versions on both computers. Use the LAN executables as well as the DLLs. The original executables still check the upstream feed.
 
-### CPU opponents (experimental in 4.0.7)
+### CPU opponents (experimental in 4.0.8)
 
 Use the same build on every PC. In a 2-4 player LAN lobby, have each human claim a slot. The host can press F6 and choose **+ Random CPU** beside each empty slot to fill. Use **Reroll** or **Remove** before the match starts. Filling the last slot may start the match immediately.
 
-Lobby data and synchronization have been tested. Match startup and CPU behavior still need in-game verification.
+Version 4.0.8 acknowledges CPU slots during loading once the local player is ready. Mixed human and CPU matches still need in-game verification.
 
 ## LAN updates
 
