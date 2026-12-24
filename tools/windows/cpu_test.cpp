@@ -2,6 +2,7 @@
 #include <cassert>
 #include <fstream>
 #include <rex/net/svr_cpu.h>
+#include <rex/net/svr_load.h>
 using rex::lan::CpuSeats;
 using C = CpuSeats;
 struct Memory {
@@ -9,8 +10,10 @@ struct Memory {
   std::array<uint8_t, 16000> seats{};
   std::array<uint8_t, 1024> match{};
   std::array<uint8_t, 2048> sync{};
+  std::array<uint8_t, 1024> stage{}; // Entrance objects and pads.
   uint8_t *TranslateVirtual(uint32_t a) {
-    if (a == 0xabf7d200) return sync.data();
+    if (a >= 0xabf7d200 && a < 0xabf7d200 + 2048) return sync.data() + a - 0xabf7d200;
+    if (a >= 0xb0200000 && a < 0xb0200000 + 1024) return stage.data() + a - 0xb0200000;
     if (a == 0xabf78520)
       return seats.data();
     if (a == 0xb03050c0 + 364)
@@ -34,6 +37,9 @@ struct Memory {
       auto *p = TranslateVirtual(0x82856ac0 + 248 * (id - 70));
       p[33] = id;
       p[34] = 'W';
+      auto *m = TranslateVirtual(0x828393e8 + 624 * (id - 70));
+      for (unsigned k = 0; k < 624; ++k)
+        m[k] = uint8_t(1 + (id * 7 + k * 13) % 255);
     }
     auto *table = seats.data();
     C::write(table + 8, 1);
@@ -64,9 +70,185 @@ struct Net {
     std::memcpy(data.data(), bytes, n);
   }
 };
+// A CPU seat must hold exactly what the game loads for that wrestler: its
+// profile, then its moveset. Everything after that stays as the game left it.
+void checkWrestler(Memory &m, const Memory &before, unsigned i) {
+  auto *s = C::seat(m.seats.data(), i);
+  const auto id = C::read(s + 304);
+  const unsigned at = m.TranslateVirtual(0x827cd428)[id];
+  assert(!memcmp(s + 320, m.TranslateVirtual(0x82856ac0 + 248 * at), 248));
+  assert(!memcmp(s + 568, m.TranslateVirtual(0x828393e8 + 624 * at), 624));
+  assert(C::read(s + 568));
+  assert(!memcmp(s + 1192, before.seats.data() + (s + 1192 - m.seats.data()),
+                 C::stride - 1192));
+}
+// Any player may skip any entrance. The model of the game's side is
+// sub_8254A010: message 0x2000 sets the flag for that entrance on every console.
+void checkSkips() {
+  uint8_t session[60]{1, 2, 3, 4, 5, 6, 7, 8, 10, 77, 255, 175};
+  const uint32_t manager = 0xb0200000, entrance = 0xb0200100, local = 0xb0200200,
+                 holder = 0xb0200300, pad = 0xb0200380;
+  auto setup = [&](Memory &m, unsigned players, unsigned scene, unsigned player) {
+    auto put = [&](uint32_t a, uint32_t v) { C::write(m.TranslateVirtual(a), v); };
+    put(0x82c69d5c, manager);
+    put(manager + 64, 3);
+    put(manager + 68, entrance);
+    put(entrance + 28, 0);
+    put(0x82839388, 1);
+    put(0x82839304, 7);
+    put(0x82c6a334, 0xabf7d200);
+    put(0x82c69d94, scene);
+    put(0xabf7d200 + 1396, players);
+    put(0xabf7d200 + 1972, 0);
+    for (unsigned i = 0; i < scene; ++i) {
+      put(0xabf7d200 + 240 + 24 * i, 1);
+      put(0xabf7d200 + 244 + 24 * i, 3);
+    }
+    put(0xabf7d200 + 240 + 24 * scene, 0);
+    put(0xabf7d200 + 244 + 24 * scene, 3);
+    put(0x828393c4, local);
+    put(local, player);
+    for (unsigned i = 0; i < 4; ++i) put(0x828378f0 + 4 * i, holder + 4 * i);
+    for (unsigned i = 0; i < 4; ++i) put(holder + 4 * i, pad + 16 * i);
+    put(0x827c7170, 0x40);
+  };
+  auto press = [&](Memory &m, unsigned player, uint32_t buttons) {
+    C::write(m.TranslateVirtual(pad + 16 * player + 12), buttons);
+  };
+  auto deliver = [](Memory &m, C::Skip s) {
+    C::write(m.TranslateVirtual(s.sync + 240 + 24 * s.scene), 1);
+  };
+  unsigned skipped = 0;
+  for (unsigned players = 2; players <= 4; ++players)
+    for (unsigned scene = 0; scene < players; ++scene)
+      for (unsigned who = 0; who < players; ++who)
+        for (uint32_t button : {0x100u, 0x40u}) {
+          // One console per player. Whoever presses, all must end up equal.
+          std::array<Memory, 4> m;
+          std::array<C, 4> side;
+          for (unsigned i = 0; i < players; ++i) {
+            setup(m[i], players, scene, i);
+            side[i].reset(session, players, i == 0);
+            side[i].start();
+            assert(!side[i].entranceSkip(m[i]));
+          }
+          press(m[who], who, button);
+          auto s = side[who].entranceSkip(m[who]);
+          assert(s && s.sync == 0xabf7d200 && s.scene == scene);
+          assert(!side[who].entranceSkip(m[who])); // Sent once per press.
+          for (unsigned i = 0; i < players; ++i) {
+            assert(i == who || !side[i].entranceSkip(m[i]));
+            deliver(m[i], s);
+          }
+          for (unsigned i = 1; i < players; ++i) assert(m[i].sync == m[0].sync);
+          for (unsigned i = 0; i < players; ++i) {
+            side[i].nextSkip = {};
+            press(m[i], i, button);
+            assert(!side[i].entranceSkip(m[i])); // Already ending.
+          }
+          ++skipped;
+        }
+  // A press must do nothing in every other state.
+  using Change = void (*)(Memory &);
+#define PUT(a, v) [](Memory &m) { C::write(m.TranslateVirtual(a), v); }
+  const Change blocked[] = {
+      PUT(0x82c69d5c, 0),                // The match itself.
+      PUT(0xb0200000 + 64, 1),           // Entrance still loading here.
+      PUT(0xb0200000 + 64, 2),           // Waiting for every console.
+      PUT(0xb0200000 + 64, 4),           // Entrance being cleaned up.
+      PUT(0xb0200000 + 68, 0),           // No entrance.
+      PUT(0xb0200100 + 28, 1),           // Ended already.
+      PUT(0x82839388, 0),                // Offline.
+      PUT(0x82839304, 4),                // Attract mode.
+      PUT(0x82c6a334, 0),                // No online match.
+      PUT(0x82c69d94, 4),                // Out of range.
+      PUT(0xabf7d200 + 244 + 24, 2),     // Another console still loading.
+      PUT(0xabf7d200 + 240 + 24, 1),     // Skipped by someone else.
+      PUT(0x828393c4, 0),                // No local player.
+      PUT(0xb0200200, 9),                // Spectator or bad slot.
+      PUT(0xb0200380 + 16 + 12, 0x80),   // A different button.
+  };
+#undef PUT
+  for (auto change : blocked) {
+    Memory m;
+    C side;
+    setup(m, 4, 1, 1);
+    press(m, 1, 0x100);
+    side.reset(session, 4, false);
+    side.start();
+    change(m);
+    assert(!side.entranceSkip(m));
+  }
+  Memory m;
+  setup(m, 4, 1, 1);
+  press(m, 1, 0x100);
+  C closed;
+  assert(!closed.entranceSkip(m)); // No session.
+  closed.reset(session, 4, false);
+  bool other = true;
+  std::thread([&] { other = bool(closed.entranceSkip(m)); }).join();
+  assert(!other);                  // Only the game's own thread.
+  closed.nextSkip = {};
+  assert(closed.entranceSkip(m));
+  printf("PASS %u entrance skips by any player, %zu states where a press does nothing\n", skipped,
+         std::size(blocked) + 2);
+}
+// The faster loader must give up when frames slip and always hand back 12 ms.
+void checkLoad() {
+  using P = rex::lan::LoadPacer;
+  using std::chrono::milliseconds;
+  auto now = P::Clock::now();
+  P::Result r;
+  auto run = [&](P &p, unsigned count, unsigned gap, unsigned every, unsigned slow) {
+    std::vector<int> set;
+    for (unsigned i = 1; i <= count; ++i) {
+      now += milliseconds(every && i % every == 0 ? slow : gap);
+      if (int v = p.frame(now)) set.push_back(v);
+    }
+    return set;
+  };
+  P smooth;
+  assert(!smooth.frame(now) && !smooth.end(now, r) && !smooth.expired(now));
+  assert(smooth.begin("12", now) == 14);
+  assert(!smooth.begin("14", now)); // A second register changes nothing.
+  assert(run(smooth, 400, 17, 0, 0).empty());
+  assert(smooth.end(now, r) && r.slice == 14 && r.frames == 400 && !r.slow);
+  assert(!smooth.end(now, r) && !smooth.frame(now));
+  P bumpy; // A rare slow frame is normal while loading.
+  bumpy.begin("12", now);
+  assert(run(bumpy, 200, 17, 10, 40).empty());
+  P slow; // Misses every other frame: 14, 13, 12 and never lower.
+  slow.begin("12", now);
+  assert((run(slow, 400, 17, 2, 33) == std::vector<int>{13, 12}));
+  assert(slow.end(now, r) && r.slice == 12 && r.slow == 200);
+  for (auto own : {"0", "8", "13", "15", ""}) { // The player's own choice stays.
+    P p;
+    assert(!p.begin(own, now) && run(p, 100, 40, 0, 0).empty());
+    assert(p.end(now, r) && !r.slice);
+  }
+  P stuck;
+  stuck.begin("12", now);
+  assert(!stuck.expired(now + milliseconds(29000)) && stuck.expired(now + milliseconds(31000)));
+  Memory m;
+  assert(!C::entranceRunning(m));
+  C::write(m.TranslateVirtual(0x82c69d5c), 0xb0200000);
+  assert(!C::entranceRunning(m));
+  C::write(m.TranslateVirtual(0xb0200000 + 64), 2);
+  assert(!C::entranceRunning(m)); // Still loading.
+  C::write(m.TranslateVirtual(0xb0200000 + 64), 3);
+  assert(C::entranceRunning(m));
+  puts("PASS online loader speeds up, backs off on slow frames and restores the setting");
+}
 int main(int argc, char **argv) {
+  checkSkips();
+  checkLoad();
   Memory initial;
   initial.load(argc, argv);
+  if (argc == 3) {
+    // The game filled P1 itself, so P1 proves the table address and layout.
+    checkWrestler(initial, initial, 0);
+    puts("PASS real player seat matches the game's profile and moveset tables");
+  }
   Memory h = initial, g = initial;
   uint8_t session[60]{1, 2, 3, 4, 5, 6, 7, 8, 10, 77, 255, 175};
   C host, guest;
@@ -90,6 +272,8 @@ int main(int argc, char **argv) {
     host.request(2, false);
     assert(host.tick(h) == 0 && C::read(h.seats.data() + 8) == 1);
     assert(C::read(C::seat(h.seats.data(), 2)) == 0);
+    for (unsigned k = 320; k < 1192; ++k)
+      assert(!C::seat(h.seats.data(), 2)[k]);
   }
   host.request(1, true);
   host.request(2, true);
@@ -116,6 +300,8 @@ int main(int argc, char **argv) {
     auto *s = C::seat(h.seats.data(), i);
     assert(C::read(s) == 13 && C::read(s + 304) == v.picks[i] &&
            s[353] == v.picks[i]);
+    checkWrestler(h, initial, i);
+    checkWrestler(g, initial, i);
     for (unsigned j = 1; j < i; ++j)
       assert(v.picks[i] != v.picks[j]);
     C::write(h.match.data() + 88 * i + 40, v.picks[i]);
@@ -333,6 +519,62 @@ int main(int argc, char **argv) {
     }
   }
   printf("PASS %u slot layouts with valid wrestler indices and preserved humans\n", cases);
+  // The running stage with every human/CPU layout. Only the last connected
+  // human may be released, and nothing but the departed counter may change.
+  unsigned released = 0, held = 0;
+  for (unsigned n = 2; n <= 4; ++n) {
+    for (unsigned mask = 1; mask < (1u << n) - 1; ++mask) {
+      for (unsigned gone = 0; gone < (1u << n); ++gone) {
+        if (gone & mask) continue; // Only humans can leave.
+        for (unsigned local = 0; local < n; ++local) {
+          if ((mask | gone) & (1u << local)) continue;
+          for (unsigned stage : {5u, 6u, 7u}) {
+            Memory m = initial;
+            C side;
+            side.view.capacity = n;
+            side.gameThread = std::this_thread::get_id();
+            side.started = true;
+            C::write(m.seats.data() + 8, n);
+            C::write(m.seats.data() + 12, n);
+            C::write(m.seats.data() + 28, 16);
+            C::write(m.TranslateVirtual(0x82c6a334), 0xabf7d200);
+            auto *r = m.sync.data();
+            unsigned left = 0;
+            for (unsigned i = 0; i < n; ++i) {
+              bool cpu = (mask & (1u << i)) != 0;
+              auto *s = C::seat(m.seats.data(), i);
+              C::write(r + 60 * i, i);
+              C::write(r + 60 * i + 4, i);
+              C::write(r + 60 * i + 8, cpu ? ~0u : 0);
+              if (gone & (1u << i)) C::write(r + 60 * i + 32, ++left);
+              if (!cpu) continue;
+              side.applied[i] = C::roster[i];
+              C::write(s + 8, 0x43505500u + i);
+              C::write(s + 12, i);
+              C::write(s + 304, side.applied[i]);
+              std::memcpy(s + 16, "CPU ", 4);
+            }
+            C::write(r + 1392, local);
+            C::write(r + 1396, n);
+            C::write(r + 1968, left);
+            C::write(r + 1972, stage);
+            auto want = m.sync;
+            unsigned humans = 0;
+            for (unsigned i = 0; i < n; ++i) humans += !((mask | gone) & (1u << i));
+            bool release = stage == 6 && humans == 1;
+            if (release) C::write(want.data() + 1968, n - 1);
+            side.tick(m);
+            assert(m.sync == want);
+            side.tick(m); // Must stay put on later frames.
+            assert(m.sync == want);
+            ++(release ? released : held);
+          }
+        }
+      }
+    }
+  }
+  assert(released && held);
+  printf("PASS %u last-human matches released, %u others left waiting\n", released, held);
   puts("PASS mixed P1/P3 load and entrance checks on both consoles and pending human guard");
   puts("PASS P2 CPU load acknowledgement and human slot guards");
   puts("PASS 100 add/reroll/remove cycles, P1 protection, guest sync, CPU "
