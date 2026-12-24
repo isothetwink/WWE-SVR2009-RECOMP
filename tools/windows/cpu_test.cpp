@@ -156,20 +156,24 @@ int main(int argc, char **argv) {
   auto *row = h.sync.data();
   C::write(row + 1396, 2);
   C::write(row + 60, 1);
+  C::write(row + 68, ~0u);
   C::write(row + 64, ~0u);
   C::write(row + 244, 2);
   host.tick(h);
   assert(C::read(row + 252) == 0);
   C::write(row + 248, 1);
+  C::write(row + 68, 0);
   C::write(row + 64, 1); // A real peer now owns this entry.
   host.tick(h);
   assert(C::read(row + 252) == 0);
   C::write(row + 64, ~0u);
+  C::write(row + 68, ~0u);
   C::write(row + 244, 1);
   host.tick(h);
   assert(C::read(row + 252) == 0);
   C::write(row + 244, 2);
   auto expected = h.sync;
+  C::write(expected.data() + 64, 1);
   C::write(expected.data() + 252, 1);
   host.tick(h);
   assert(h.sync == expected);
@@ -218,6 +222,7 @@ int main(int argc, char **argv) {
     C::write(r + 244, 2);
     for (unsigned i = 0; i < 4; ++i) {
       C::write(r + 60 * i, i);
+      C::write(r + 60 * i + 8, i < 2 ? 0u : ~0u);
       C::write(r + 60 * i + 4, i < 2 ? 2 * i : ~0u);
     }
     C::write(r + 248 + 4 * local, 1);
@@ -230,7 +235,14 @@ int main(int argc, char **argv) {
     side.tick(m);
     assert(m.sync == pending);
     C::write(r + 64, 2);
+    C::write(r + 128, 0);
+    pending = m.sync;
+    side.tick(m);
+    assert(m.sync == pending);
+    C::write(r + 128, ~0u);
     auto done = m.sync;
+    C::write(done.data() + 124, 1);
+    C::write(done.data() + 184, 3);
     C::write(done.data() + 256, 1);
     C::write(done.data() + 260, 1);
     side.tick(m);
@@ -269,10 +281,58 @@ int main(int argc, char **argv) {
       side.tick(m);
       assert(m.sync == done);
     }
+    unsigned seen = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      unsigned slot = C::read(r + 60 * i + 4);
+      assert(slot < 4);
+      seen |= 1u << slot;
+    }
+    assert(seen == 15);
     puts("PASS post-entrance checks 2 and 4");
   };
   mixed(host, h, 0);
   mixed(guest, g, 1);
+  unsigned cases = 0;
+  for (unsigned n = 2; n <= 4; ++n) {
+    for (unsigned mask = 1; mask < (1u << n) - 1; ++mask) {
+      C side;
+      auto seats = initial.seats;
+      std::array<unsigned, 4> slots{0, 1, 2, 3};
+      for (unsigned i = 0; i < n; ++i) {
+        if (!(mask & (1u << i))) continue;
+        auto *s = C::seat(seats.data(), i);
+        side.applied[i] = C::roster[i];
+        C::write(s + 8, 0x43505500u + i);
+        C::write(s + 12, i);
+        C::write(s + 304, side.applied[i]);
+        std::memcpy(s + 16, "CPU ", 4);
+      }
+      do {
+        std::array<uint8_t, 2048> data{};
+        auto *r = data.data();
+        C::write(r + 1396, n);
+        C::write(r + 1972, 2);
+        for (unsigned i = 0; i < n; ++i) {
+          bool cpu = (mask & (1u << slots[i])) != 0;
+          C::write(r + 60 * i, i);
+          C::write(r + 60 * i + 4, cpu ? ~0u : slots[i]);
+          C::write(r + 60 * i + 8, cpu ? ~0u : 0);
+          C::write(r + 60 * i + 36, cpu ? 0 : 1);
+        }
+        side.acknowledgeCpus(seats.data(), r, n);
+        unsigned seen = 0;
+        for (unsigned i = 0; i < n; ++i) {
+          unsigned slot = C::read(r + 60 * i + 4);
+          assert(slot < n && C::read(r + 60 * i + 36) == 1);
+          if (!(mask & (1u << slots[i]))) assert(slot == slots[i]);
+          seen |= 1u << slot;
+        }
+        assert(seen == (1u << n) - 1);
+        ++cases;
+      } while (std::next_permutation(slots.begin(), slots.begin() + n));
+    }
+  }
+  printf("PASS %u slot layouts with valid wrestler indices and preserved humans\n", cases);
   puts("PASS mixed P1/P3 load and entrance checks on both consoles and pending human guard");
   puts("PASS P2 CPU load acknowledgement and human slot guards");
   puts("PASS 100 add/reroll/remove cycles, P1 protection, guest sync, CPU "
