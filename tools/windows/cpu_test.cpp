@@ -194,6 +194,22 @@ int main(int argc, char **argv) {
   host.broadcast(net);
   sync(0x0a4dffaf);
   assert(host.snapshot().picks == guest.snapshot().picks);
+  const auto oldPacket = net.data;
+  const auto oldPick = guest.snapshot().picks[1];
+  const auto previousNotice = guest.snapshot().showUntil;
+  host.request(1, true);
+  host.tick(h);
+  host.broadcast(net);
+  sync(0x0a4dffaf);
+  auto reroll = guest.snapshot();
+  assert(oldPick != reroll.picks[1] && host.snapshot().picks == reroll.picks);
+  assert(!reroll.names[1].empty() && host.snapshot().names == reroll.names);
+  assert(reroll.showUntil >= previousNotice && reroll.showUntil > std::chrono::steady_clock::now());
+  assert(C::read(C::seat(g.seats.data(), 1) + 304) == reroll.picks[1]);
+  net.data = oldPacket;
+  sync(0x0a4dffaf);
+  assert(guest.snapshot().picks == reroll.picks);
+  puts("PASS guest reroll, notice and stale packet rejection");
   auto mixed = [](C &side, Memory &m, unsigned local) {
     side.start();
     C::write(m.seats.data() + 28, 16);
@@ -239,6 +255,21 @@ int main(int argc, char **argv) {
       side.tick(m);
       assert(m.sync == done);
     }
+    for (unsigned stage : {2u, 4u}) {
+      C::write(r + 1972, stage);
+      unsigned off = stage == 2 ? 36 : 40;
+      C::write(r + off + 60 * local, 1);
+      pending = m.sync;
+      side.tick(m);
+      assert(m.sync == pending);
+      C::write(r + off + 60 * (1 - local), 1);
+      done = m.sync;
+      C::write(done.data() + off + 120, 1);
+      C::write(done.data() + off + 180, 1);
+      side.tick(m);
+      assert(m.sync == done);
+    }
+    puts("PASS post-entrance checks 2 and 4");
   };
   mixed(host, h, 0);
   mixed(guest, g, 1);

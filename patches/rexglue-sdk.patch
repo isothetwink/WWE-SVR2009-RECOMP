@@ -378,10 +378,10 @@ index 621c295..a83589f 100644
                             uint8_t slots_total,
 diff --git a/include/rex/net/svr_cpu.h b/include/rex/net/svr_cpu.h
 new file mode 100644
-index 0000000..3399c0b
+index 0000000..88a958d
 --- /dev/null
 +++ b/include/rex/net/svr_cpu.h
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,359 @@
 +#pragma once
 +#include <algorithm>
 +#include <array>
@@ -425,6 +425,7 @@ index 0000000..3399c0b
 +  struct View {
 +    unsigned capacity = 0;
 +    bool hosting = false, editable = false;
++    std::chrono::steady_clock::time_point showUntil{};
 +    std::array<bool, 4> occupied{};
 +    Picks picks{};
 +    std::array<std::string, 4> names{};
@@ -508,7 +509,7 @@ index 0000000..3399c0b
 +      const auto now = std::chrono::steady_clock::now();
 +      if (!view.hosting || !revision || now < next || started)
 +        return;
-+      next = now + std::chrono::milliseconds(350);
++      next = now + std::chrono::milliseconds(150);
 +      std::memcpy(packet.data(), "CPU1", 4);
 +      std::memcpy(packet.data() + 4, kid.data(), 8);
 +      write(packet.data() + 12, revision);
@@ -551,6 +552,12 @@ index 0000000..3399c0b
 +  void acknowledgeCpus(uint8_t* table, uint8_t* sync, unsigned n) const {
 +    if (read(sync + 1396) != n)
 +      return;
++    // The post-entrance handshake uses per-console words instead of
++    // the row array. sub_82549910 and sub_82549A30 check offsets 36
++    // and 40 respectively, with the same 60-byte participant stride.
++    const auto stage = read(sync + 1972);
++    if (stage == 2 || stage == 4)
++      acknowledgeRow(table, sync, sync + (stage == 2 ? 36 : 40), n, 60);
 +    // sub_82549E00 accepts four 24-byte rows. The first entrance
 +    // waits on row 1 even after the initial load (row 0) completes.
 +    for (unsigned row = 0; row < 4; ++row) {
@@ -560,7 +567,8 @@ index 0000000..3399c0b
 +    }
 +  }
 +
-+  void acknowledgeRow(uint8_t* table, uint8_t* sync, uint8_t* ack, unsigned n) const {
++  void acknowledgeRow(uint8_t* table, uint8_t* sync, uint8_t* ack, unsigned n,
++                      unsigned step = 4) const {
 +    unsigned cpuMask = 0, humanMask = 0, missing = 0;
 +    for (unsigned i = 0; i < n; ++i) {
 +      auto* s = seat(table, i);
@@ -579,15 +587,15 @@ index 0000000..3399c0b
 +      }
 +      // Wait for each actual console, including the local one, before
 +      // filling any absent participant. Reject partial or duplicate maps.
-+      if (slot >= n || (humanMask & (1u << slot)) || read(ack + 4 * i) != 1)
++      if (slot >= n || (humanMask & (1u << slot)) || read(ack + step * i) != 1)
 +        return;
 +      humanMask |= 1u << slot;
 +    }
 +    if (!humanMask || (cpuMask & humanMask) || (cpuMask | humanMask) != (1u << n) - 1)
 +      return;
 +    for (unsigned i = 0; i < n; ++i)
-+      if ((missing & (1u << i)) && read(ack + 4 * i) == 0)
-+        write(ack + 4 * i, 1);
++      if ((missing & (1u << i)) && read(ack + step * i) == 0)
++        write(ack + step * i, 1);
 +  }
 +
 +  template <typename Memory>
@@ -699,6 +707,8 @@ index 0000000..3399c0b
 +        write(table, 1);
 +        write(table + 4, 2);
 +      }
++      if (view.picks != applied)
++        view.showUntil = std::chrono::steady_clock::now() + std::chrono::seconds(7);
 +      view.picks = applied;
 +    }
 +    // sub_8254A1E0 waits in state 2 for sub_825497F8 to see a load
@@ -5412,21 +5422,22 @@ index 28b44a4..2d4430e 100644
  }  // namespace util
  }  // namespace rex::ui::d3d12
 diff --git a/src/ui/imgui_drawer.cpp b/src/ui/imgui_drawer.cpp
-index 1a3c977..41ab35d 100644
+index 1a3c977..36faad5 100644
 --- a/src/ui/imgui_drawer.cpp
 +++ b/src/ui/imgui_drawer.cpp
-@@ -21,6 +21,10 @@
+@@ -21,6 +21,11 @@
  #include <rex/logging.h>
  #include <rex/ui/imgui_dialog.h>
  #include <rex/ui/imgui_drawer.h>
 +#if REXGLUE_ENABLE_REXNET
 +#include <rex/ui/keybinds.h>
 +#include <rex/ui/overlay/rexnet_overlay.h>
++#include <rex/net/svr_cpu.h>
 +#endif
  #include <rex/ui/ui_event.h>
  #include <rex/ui/window.h>
  
-@@ -91,6 +95,11 @@ void ApplyDefaultStyle(ImGuiStyle& style) {
+@@ -91,6 +96,11 @@ void ApplyDefaultStyle(ImGuiStyle& style) {
  
  }  // namespace
  
@@ -5438,7 +5449,7 @@ index 1a3c977..41ab35d 100644
  ImGuiDrawer::ImGuiDrawer(rex::ui::Window* window, size_t z_order, FontSetupCallback font_setup,
                           StyleSetupCallback style_setup)
      : window_(window),
-@@ -98,9 +107,23 @@ ImGuiDrawer::ImGuiDrawer(rex::ui::Window* window, size_t z_order, FontSetupCallb
+@@ -98,9 +108,23 @@ ImGuiDrawer::ImGuiDrawer(rex::ui::Window* window, size_t z_order, FontSetupCallb
        font_setup_(std::move(font_setup)),
        style_setup_(std::move(style_setup)) {
    Initialize();
@@ -5462,8 +5473,36 @@ index 1a3c977..41ab35d 100644
    SetPresenter(nullptr);
    SetWindowTextInputActive(false);
    if (!dialogs_.empty()) {
+@@ -440,6 +464,27 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
+   }
+   dialog_loop_next_index_ = SIZE_MAX;
+ 
++#if REXGLUE_ENABLE_REXNET
++  // Guests should see a reroll without opening F6 or losing pad input.
++  if (!lan_dialog) {
++    const auto roster = lan::cpuSeats.snapshot();
++    if (!roster.hosting && std::chrono::steady_clock::now() < roster.showUntil) {
++      ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 18, 18), ImGuiCond_Always, ImVec2(1, 0));
++      ImGui::SetNextWindowBgAlpha(.93f);
++      if (ImGui::Begin("##svr_cpu_lineup", nullptr, ImGuiWindowFlags_NoDecoration |
++                       ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
++                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing)) {
++        ImGui::TextColored(ImVec4(.35f, .8f, 1.f, 1.f), "CPU opponents   [F6]");
++        if (!lan::CpuSeats::count(roster.picks))
++          ImGui::TextUnformatted("All CPUs removed");
++        for (unsigned i = 0; i < roster.capacity; ++i)
++          if (roster.picks[i])
++            ImGui::Text("P%u   %s", i + 1, roster.names[i].c_str());
++      }
++      ImGui::End();
++    }
++  }
++#endif
+   ImGui::Render();
+   ImDrawData* draw_data = ImGui::GetDrawData();
+   if (draw_data) {
 diff --git a/src/ui/overlay/rexnet_overlay.cpp b/src/ui/overlay/rexnet_overlay.cpp
-index 7b7943a..20b8091 100644
+index 7b7943a..8cbc1ae 100644
 --- a/src/ui/overlay/rexnet_overlay.cpp
 +++ b/src/ui/overlay/rexnet_overlay.cpp
 @@ -1,3 +1,4 @@
@@ -5483,7 +5522,7 @@ index 7b7943a..20b8091 100644
  #include <mutex>
  
  #include <imgui.h>
-@@ -45,314 +48,142 @@ RexNetOverlayStatus QueryRexNetStatus() {
+@@ -45,314 +48,146 @@ RexNetOverlayStatus QueryRexNetStatus() {
  RexNetOverlayDialog::RexNetOverlayDialog(ImGuiDrawer* imgui_drawer) : ImGuiDialog(imgui_drawer) {}
  RexNetOverlayDialog::~RexNetOverlayDialog() = default;
  
@@ -5570,9 +5609,11 @@ index 7b7943a..20b8091 100644
 +      ImGui::TextDisabled("Currently offline");
 +    ImGui::Separator();
 +    const auto seats=lan::cpuSeats.snapshot();
-+    if(seats.capacity && seats.hosting) {
++    if(seats.capacity) {
 +      ImGui::TextUnformatted("CPU opponents");
-+      if (!seats.editable)
++      if (!seats.hosting)
++        ImGui::TextDisabled("Live lineup from the host");
++      else if (!seats.editable)
 +        ImGui::TextDisabled("Claim a player slot first. Locked during play.");
 +      else
 +        ImGui::TextWrapped("Add a random superstar to an empty slot. Filling the last slot may start the match.");
@@ -5583,6 +5624,8 @@ index 7b7943a..20b8091 100644
 +        ImGui::SameLine(46);
 +        if(seats.occupied[i]) {
 +          ImGui::TextDisabled("Player");
++        } else if (!seats.hosting) {
++          ImGui::TextUnformatted(seats.picks[i] ? seats.names[i].c_str() : "Empty");
 +        } else {
 +          ImGui::BeginDisabled(!seats.editable);
 +          if(seats.picks[i]) {
