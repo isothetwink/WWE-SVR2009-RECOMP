@@ -2,8 +2,8 @@
 
 ## First-time setup
 
-- **New players** can [download the full Windows package](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.1.4/SVR2009-LAN-FULL.zip). Extract it to a new folder, run `svr2009.exe` and select your own Xbox 360 disc image. No compiler or separate builder is needed.
-- **Existing players** can [download the LAN update](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.1.4/SVR2009-LAN-PC.zip). Close the game and extract it over the existing installation. Once on LAN, use F1 for future updates.
+- **New players** can [download the full Windows package](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.1.5/SVR2009-LAN-FULL.zip). Extract it to a new folder, run `svr2009.exe` and select your own Xbox 360 disc image. No compiler or separate builder is needed.
+- **Existing players** can [download the LAN update](https://github.com/isothetwink/WWE-SVR2009-RECOMP/releases/download/v4.1.5/SVR2009-LAN-PC.zip). Close the game and extract it over the existing installation. Once on LAN, use F1 for future updates.
 - **Developers** can [download the LAN source with build scripts](https://github.com/isothetwink/WWE-SVR2009-RECOMP/archive/refs/heads/vpn-lan.zip). See [Building from source](#lan-build) below.
 
 ## VPN play
@@ -12,13 +12,15 @@ Start svr2009.exe and press F6. Choose Host or Join, enter your player name and 
 
 This experimental fork uses the RexNet branch of ReXGlue. The networking runtime is compiled into rexruntime.dll. The supplied Windows runtime works with the existing 4.0-series game binaries. A fresh source build requires Rust stable for x64 MSVC and the original setup steps below, including the user's own shader cache. Use the fork's runtime with matching versions on both computers. Use the LAN executables as well as the DLLs. The original executables still check the upstream feed.
 
-### CPU opponents (experimental in 4.1.4)
+### CPU opponents (experimental in 4.1.5)
 
 Use the same build on every PC. In a 2-4 player LAN lobby, have each human claim a slot. The host can press F6 and choose **+ Random CPU** beside each empty slot to fill. Use **Reroll** or **Remove** before the match starts. Guests see the current CPU lineup for seven seconds after a change and can check it again with F6. Filling the last slot may start the match immediately.
 
-Use 4.1.4 on every PC for mixed lobbies. The game waits for all human confirmations and fills the remaining CPU confirmations in network order. Mixed human and CPU matches still need in-game verification.
+Use 4.1.5 on every PC for mixed lobbies. The game waits for all human confirmations and fills the remaining CPU confirmations in network order. Mixed human and CPU matches still need in-game verification.
 
 Any player can skip any entrance online, including those of the CPUs, with the usual skip button. The skip is shared with every PC.
+
+LAN matches use 60 FPS mode. Guests log differences from the host every 60 network frames under SvR sync in game.log. The input, action, position and roster masks use bits 1, 2, 4 and 8 for P1 through P4. Zero means the samples agree. These checks do not change game state. In Hell in a Cell matches with at least three wrestlers, CPUs prefer opponents who need fewer door or roof transitions to reach.
 
 ## LAN updates
 

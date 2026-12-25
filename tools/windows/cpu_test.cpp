@@ -8,10 +8,13 @@ using C = CpuSeats;
 struct Memory {
   std::vector<uint8_t> globals = std::vector<uint8_t>(0x560000);
   std::array<uint8_t, 16000> seats{};
+  std::array<uint8_t, 0x5000> fighters{};
   std::array<uint8_t, 1024> match{};
   std::array<uint8_t, 2048> sync{};
   std::array<uint8_t, 1024> stage{}; // Entrance objects and pads.
   uint8_t *TranslateVirtual(uint32_t a) {
+    if (a >= 0xa1000000 && a < 0xa1005000)
+      return fighters.data() + a - 0xa1000000;
     if (a >= 0xabf7d200 && a < 0xabf7d200 + 2048) return sync.data() + a - 0xabf7d200;
     if (a >= 0xb0200000 && a < 0xb0200000 + 1024) return stage.data() + a - 0xb0200000;
     if (a == 0xabf78520)
@@ -239,7 +242,106 @@ void checkLoad() {
   assert(C::entranceRunning(m));
   puts("PASS online loader speeds up, backs off on slow frames and restores the setting");
 }
+void testCellTargets() {
+  Memory m;
+  C side;
+  auto* table = m.seats.data();
+  auto* cpu = C::seat(table, 1);
+  side.applied[1] = 102;
+  C::write(cpu + 8, 0x43505501);
+  C::write(cpu + 304, 102);
+  std::memcpy(cpu + 16, "CPU ", 4);
+  auto fighter = [&](unsigned i) { return m.fighters.data() + i * 4096; };
+  auto addr = [](unsigned i) { return 0xa1000000u + i * 4096; };
+  for (unsigned i = 0; i < 4; ++i) {
+    auto* f = fighter(i);
+    C::write(m.TranslateVirtual(0x828377cc + i * 4), addr(i));
+    C::write(f + 624, i);
+    C::write(f + 792, i % 2);
+    C::write(f + 272, addr(i) + 256);
+    C::write(f + 1884, addr(i) + 2048);
+    C::write(f + 2048 + 108, addr(i) + 2200);
+    C::write(f + 2048 + 128, addr(i) + 2204);
+    C::write(f + 2204, addr(i) + 2304);
+    C::write(f + 2304 + 72, addr(i));
+    C::write(f + 1576, addr(0));
+    C::write(f + 2304 + 92, addr(0));
+  }
+  auto* rules = m.TranslateVirtual(0x82838318);
+  fighter(0)[410] = 10;
+  auto original = m.fighters;
+  auto poll = [&] { side.preferCellOpponents(m, table, 4); };
+  poll();
+  assert(original == m.fighters);
+  rules[20] = 1;
+  poll();
+  assert(C::read(fighter(1) + 1572) == 2 && C::read(fighter(1) + 1576) == addr(2));
+  assert(C::read(fighter(1) + 2304 + 92) == addr(2));
+  for (unsigned i : {0u, 2u, 3u})
+    assert(!memcmp(fighter(i), original.data() + i * 4096, 4096));
+  auto stable = m.fighters;
+  poll();
+  assert(m.fighters == stable);
+  m.fighters = original;
+  fighter(2)[410] = 10;
+  poll();
+  assert(C::read(fighter(1) + 1572) == 0); // All opponents on roof, teammate inside.
+  m.fighters = original;
+  fighter(0)[410] = 1;
+  C::write(fighter(0) + 256, 0x42480000); // outside the door
+  poll();
+  assert(C::read(fighter(1) + 1572) == 2);
+  m.fighters = original;
+  C::write(fighter(1) + 256, 0x42280000); // in doorway
+  poll();
+  assert(C::read(fighter(1) + 1572) == 0);
+  m.fighters = original;
+  C::write(fighter(2) + 2200, 2);
+  poll();
+  assert(C::read(fighter(1) + 1572) == 0);
+  m.fighters = original;
+  fighter(1)[410] = fighter(2)[410] = 10;
+  fighter(0)[410] = 0;
+  poll();
+  assert(C::read(fighter(1) + 1572) == 2);
+  C host, guest;
+  uint8_t session[12]{1,2,3,4,5,6,7,8,10,77,255,175};
+  host.reset(session,4,true);
+  guest.reset(session,4,false);
+  C::write(m.sync.data()+1396,4);
+  for(unsigned i=0;i<4;++i) C::write(m.sync.data()+60*i+4,i);
+  auto take = [&](C& c,unsigned frame) { c.sample(m,table,m.sync.data(),4,frame); };
+  take(host,60);
+  take(guest,60);
+  take(guest,120);
+  auto send = [&](unsigned from) { guest.receive(from,host.outgoing.data(),80); };
+  send(42);
+  assert(!guest.takeReport().frame);
+  host.outgoing[4]^=1;
+  send(0x0a4dffaf);
+  assert(!guest.takeReport().frame);
+  host.outgoing[4]^=1;
+  send(0x0a4dffaf);
+  auto check=guest.takeReport();
+  assert(check.frame==60 && !check.input && !check.position && !check.action && !check.roster);
+  C::write(fighter(1)+192,33);
+  C::write(fighter(2)+256,1);
+  C::write(m.sync.data()+52,1);
+  C::write(C::seat(table,3)+304,101);
+  take(host,120);
+  send(0x0a4dffaf);
+  check=guest.takeReport();
+  assert(check.frame==120 && check.input==1 && check.position==4 && check.action==2 && check.roster==8);
+  take(host,180);
+  send(0x0a4dffaf);
+  take(guest,180);
+  assert(guest.takeReport().frame==180);
+  puts("PASS matched network frames, early and late reports, cross-session rejection, per-slot differences");
+  puts("PASS cell door and roof targeting, Steel Cage exclusion, teammate and human guards");
+}
+
 int main(int argc, char **argv) {
+  testCellTargets();
   checkSkips();
   checkLoad();
   Memory initial;
